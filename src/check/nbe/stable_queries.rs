@@ -80,8 +80,10 @@ pub(super) struct Queries {
 
 impl Queries {
     pub(super) fn for_worker(jobs: usize) -> Option<Box<Self>> {
+        // Off unless asked for (`1`, or `stats` to print its counts): on
+        // the Mathlib benchmarks its upkeep costs more than its hits save.
         let mode = std::env::var("NITROLEAN_STABLE_QUERIES");
-        if mode.as_deref() == Ok("0") {
+        if !matches!(mode.as_deref(), Ok("1" | "stats")) {
             return None;
         }
         let node_limit = (NODE_BUDGET / jobs).min(MAX_NODES);
