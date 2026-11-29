@@ -1511,11 +1511,18 @@ impl ElimNested {
                 {
                     return Ok(Some(tc.st.cnst(new, ls)));
                 }
-                let mut args = Vec::new();
-                let f = tc.st.spine(t, &mut args);
-                let ExprNode::Const(fname, _) = tc.st.node(f) else {
+                // Most subterms are not applications of an auxiliary type
+                // or constructor: find the head before collecting arguments.
+                let ExprNode::Const(fname, _) = tc.st.node(tc.st.head(t)) else {
                     return Ok(None);
                 };
+                if self.aux_nested(fname).is_none()
+                    && self.nested_if_aux_ctor(aux_decls, fname).is_none()
+                {
+                    return Ok(None);
+                }
+                let mut args = Vec::new();
+                tc.st.spine(t, &mut args);
                 if let Some(nested) = self.aux_nested(fname) {
                     if args.len() < np {
                         return err("failed to restore nested inductive types, auxiliary type is not applied to all parameters");
@@ -1702,19 +1709,51 @@ impl ElimNested {
             for &(nested, _) in &self.aux {
                 tc.check(nested, &d.lparams)?;
             }
+            // Constructors first, under the block's own universe
+            // parameters, before anything is cached under a recursor's.
             for x in &out {
-                match x.kind {
-                    DeclKind::Constructor { .. } => {
-                        tc.check(x.ty, &d.lparams)?;
+                if let DeclKind::Constructor { .. } = x.kind {
+                    tc.check(x.ty, &d.lparams)?;
+                }
+            }
+            // The recursors' types are Π over the same parameters, motives
+            // and minor premises: those binder types are checked once.
+            let mut groups: Vec<(usize, Vec<NameId>, Vec<ExprId>)> = Vec::new();
+            for x in &out {
+                if let DeclKind::Recursor {
+                    num_params,
+                    num_motives,
+                    num_minors,
+                    ..
+                } = x.kind
+                {
+                    let k = (num_params + num_motives + num_minors) as usize;
+                    let lps: Vec<NameId> = tc.st.lparams(x).to_vec();
+                    match groups.iter_mut().find(|g| g.0 == k && g.1 == lps) {
+                        Some(g) => g.2.push(x.ty),
+                        None => groups.push((k, lps, vec![x.ty])),
                     }
-                    DeclKind::Recursor { rules, .. } => {
-                        let lps: Vec<NameId> = tc.st.lparams(x).to_vec();
-                        tc.check(x.ty, &lps)?;
-                        for r in tc.st.rec_rules(rules).to_vec() {
-                            tc.check(r.rhs, &lps)?;
-                        }
-                    }
-                    _ => {}
+                }
+            }
+            for (k, lps, tys) in &groups {
+                tc.check_with_prefix(tys, *k, true, lps)?;
+            }
+            for x in &out {
+                if let DeclKind::Recursor {
+                    rules,
+                    num_params,
+                    num_motives,
+                    num_minors,
+                    ..
+                } = x.kind
+                {
+                    let lps: Vec<NameId> = tc.st.lparams(x).to_vec();
+                    // Every rule is a λ over the recursor's parameters,
+                    // motives and minor premises: those binder types are
+                    // checked once for all the rules.
+                    let rhs: Vec<ExprId> = tc.st.rec_rules(rules).iter().map(|r| r.rhs).collect();
+                    let k = (num_params + num_motives + num_minors) as usize;
+                    tc.check_with_prefix(&rhs, k, false, &lps)?;
                 }
             }
             Ok::<(), KErr>(())
