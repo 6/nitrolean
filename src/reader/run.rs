@@ -362,7 +362,7 @@ fn id_is(
 /// `SHORT` if the ids have at most 8 digits (`len`), which are then
 /// compared as text.
 #[inline(always)]
-fn exprs<const SHORT: bool>(
+fn exprs<const SHORT: bool, const LEN: u32>(
     s: &[u8],
     e: u64,
     (len, limit): (u32, u64),
@@ -373,7 +373,13 @@ fn exprs<const SHORT: bool>(
     let (mut pos, mut e2) = (0, e);
     // Ids of up to 8 digits are compared as text; `txt` is `e2`'s.
     // (So that the compiler knows which way `id_is` goes.)
-    let len = if SHORT { len.min(8) } else { len.max(9) };
+    let len = if LEN != 0 {
+        LEN
+    } else if SHORT {
+        len.min(8)
+    } else {
+        len.max(9)
+    };
     let shift = 64 - 8 * len.min(8);
     // The last line start with a whole window.
     let Some(stop) = s.len().checked_sub(WIN) else {
@@ -479,7 +485,30 @@ fn long_exprs(
     txt: u64,
     out: &mut impl Records,
 ) -> (usize, u64, u64) {
-    exprs::<false>(s, e, ids, txt, out)
+    exprs::<false, 0>(s, e, ids, txt, out)
+}
+
+/// [`exprs`] for ids of at most 8 digits.
+#[inline(always)]
+fn short_exprs(
+    s: &[u8],
+    e: u64,
+    ids: (u32, u64),
+    txt: u64,
+    out: &mut impl Records,
+) -> (usize, u64, u64) {
+    // One loop per length, so that it is a constant there.
+    match ids.0 {
+        1 => exprs::<true, 1>(s, e, ids, txt, out),
+        2 => exprs::<true, 2>(s, e, ids, txt, out),
+        3 => exprs::<true, 3>(s, e, ids, txt, out),
+        4 => exprs::<true, 4>(s, e, ids, txt, out),
+        5 => exprs::<true, 5>(s, e, ids, txt, out),
+        6 => exprs::<true, 6>(s, e, ids, txt, out),
+        7 => exprs::<true, 7>(s, e, ids, txt, out),
+        8 => exprs::<true, 8>(s, e, ids, txt, out),
+        _ => exprs::<true, 0>(s, e, ids, txt, out),
+    }
 }
 
 /// [`exprs`] for any ids, a batch at a time: from `e`, across their
@@ -491,7 +520,7 @@ pub(super) fn all_exprs(s: &[u8], e: u64, ids: &mut Ids, out: &mut impl Records)
         ids.seek(e2);
         let limit = ids.next.min(e2 + BATCH);
         let (n, m, txt) = if ids.len <= 8 {
-            exprs::<true>(&s[pos..], e2, (ids.len, limit), ids.txt, out)
+            short_exprs(&s[pos..], e2, (ids.len, limit), ids.txt, out)
         } else {
             long_exprs(&s[pos..], e2, (ids.len, limit), ids.txt, out)
         };
