@@ -210,7 +210,7 @@ pub struct Nbe<'e> {
     /// `checked_closed`'s key for `lparams`, or `None` until computed.
     lparams_key: Option<u64>,
     /// Ids of lists of universe parameters, from 1.
-    lparams_ids: std::collections::HashMap<Vec<NameId>, u64>,
+    lparams_ids: std::collections::HashMap<Vec<NameId>, u64, crate::hash::FixedSip>,
     /// Work done, in steps of evaluation and reduction (`tick`).
     ticks: u64,
     /// The step past which the current attempt stops (`attempt`), or
