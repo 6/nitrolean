@@ -106,8 +106,8 @@ env:
   # gruszka as the arena's checkers/gruszka.yaml builds it (arena commit
   # bc9df997826c3868b90b6f486e72e7d855b97130).
   GRUSZKA_URL: https://github.com/jasisz/gruszka
-  GRUSZKA_TAG: v0.2.4
-  GRUSZKA_REV: ef1dbf34d045a24d7cb37d0a9362f5c12dfb95e9
+  GRUSZKA_TAG: v0.2.6
+  GRUSZKA_REV: 340e1654b2c77e1a788bc29f57bffdef67543d8f
   SUSZ_VERSION: 0.5.0
   INIT_SUSZ_URL: https://huggingface.co/datasets/jasisz/susz/resolve/108beeec4e2524eeee237330ec6dd99ee2e50216/susz-0.1/init.susz
   INIT_SUSZ_SHA256: b775c241147ff359c4b50aceef2f47282dad9123ecb9f39e28b3c4db21d638d4
