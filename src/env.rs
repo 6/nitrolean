@@ -5,7 +5,9 @@
 //! constructors) are ranges into one shared pool, so a declaration owns no
 //! heap memory of its own.
 
-use hashbrown::{HashMap, HashSet};
+// hashbrown's maps with its default hash, seeded the same on every run.
+type HashMap<K, V> = hashbrown::HashMap<K, V, crate::hash::FixedFold>;
+type HashSet<K> = hashbrown::HashSet<K, crate::hash::FixedFold>;
 
 use num_bigint::BigUint;
 
@@ -332,7 +334,7 @@ impl NameIndex {
         }
         let mut small = vec![0u16; self.v.len()];
         let mut bases = Vec::with_capacity((self.v.len() >> GROUP_BITS) + 1);
-        let mut far = HashMap::new();
+        let mut far = HashMap::default();
         for (g, chunk) in self.v.chunks(1 << GROUP_BITS).enumerate() {
             let base = chunk
                 .iter()
@@ -371,7 +373,7 @@ impl NameIndex {
         self.v = v;
         self.small = Vec::new();
         self.bases = Vec::new();
-        self.far = HashMap::new();
+        self.far = HashMap::default();
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {

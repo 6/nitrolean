@@ -7,7 +7,8 @@
 //! entry, and only falls back to a dense table (4 bytes per id) or, for ids
 //! far beyond the count seen so far, a hash map, when the input deviates.
 
-use hashbrown::HashMap;
+// hashbrown's maps with its default hash, seeded the same on every run.
+type HashMap<K, V> = hashbrown::HashMap<K, V, crate::hash::FixedFold>;
 
 const NONE: u32 = u32::MAX;
 
@@ -38,7 +39,7 @@ impl IdMap {
             identity: prebound,
             dense_mode: false,
             dense: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: HashMap::default(),
             next: prebound,
         }
     }

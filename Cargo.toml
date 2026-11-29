@@ -25,6 +25,7 @@ path = "src/bin/nlean.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+foldhash = { version = "0.2", default-features = false }
 hashbrown = "0.17"
 libc = "0.2"
 memmap2 = "0.9"
