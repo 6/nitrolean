@@ -358,7 +358,7 @@ impl Nbe<'_> {
             _ if EAGER_MEMO && self.eager_depth < EAGER_DEPTH => self.eager(e, node, env, ls),
             _ => {
                 let t = self.thunk_value(e, env, ls);
-                let f = self.a.r(t).forced;
+                let f = self.a.r(t).forced();
                 if f != super::val::NONE {
                     return V(f);
                 }
@@ -415,7 +415,7 @@ impl Nbe<'_> {
         if n > EAGER_MEMO_RANGE {
             // Deep: through a thunk, whose environment is cut once.
             let t = self.thunk_value(e, env, ls);
-            let f = self.a.r(t).forced;
+            let f = self.a.r(t).forced();
             if f != super::val::NONE {
                 return V(f);
             }
@@ -503,7 +503,7 @@ impl Nbe<'_> {
             ExprNode::Const(..) | ExprNode::FVar(_) => true,
             ExprNode::BVar(i) => match self.a.lookup(env, i) {
                 Some(v) => {
-                    let f = self.a.r(v).forced;
+                    let f = self.a.r(v).forced();
                     let v = if f != super::val::NONE { V(f) } else { v };
                     matches!(self.a.get(v), Val::Const(..) | Val::FVar(..))
                 }
@@ -518,12 +518,12 @@ impl Nbe<'_> {
     pub fn force(&mut self, v: V) -> V {
         match self.a.get(v) {
             Val::Thunk(e, env, ls) => {
-                let f = self.a.r(v).forced;
+                let f = self.a.r(v).thunk_forced();
                 if f != super::val::NONE {
                     return V(f);
                 }
                 let r = self.eval(e, env, ls);
-                self.a.rm(v).forced = r.0;
+                self.a.rm(v).set_thunk_forced(r);
                 r
             }
             _ => v,

@@ -1319,7 +1319,7 @@ impl Nbe<'_> {
     }
 
     fn forced_or(&self, v: V) -> V {
-        let f = self.a.r(v).forced;
+        let f = self.a.r(v).forced();
         if f != super::val::NONE { V(f) } else { v }
     }
 

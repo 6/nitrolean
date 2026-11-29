@@ -197,19 +197,19 @@ pub struct LsNode {
     pub levels: LevelList,
 }
 
-/// A value with what is known about it.
+/// A value with what is known about it, in 16 bytes: flags and five
+/// memos, each a value id in 24 bits, all ones when unset.
+///
+/// Each word holds a memo in its upper 24 bits: so read with an
+/// arithmetic shift, an unset one is `NONE` (value ids are below 2^23).
+/// The low byte of the first holds the flags, those of the others a byte
+/// each of the type memo. A thunk's forced value and a neutral's delta
+/// unfolding share one memo: only a thunk is forced and only a neutral
+/// unfolds, and each reads (and writes) it only in its mode.
 #[derive(Clone, Copy)]
+#[repr(C, align(16))]
 pub struct Rec {
-    /// The low byte holds flags. The upper bits hold the core memo with
-    /// cheap projections, encoded as the value id plus one (zero is empty).
-    flags: u32,
-    /// What a thunk evaluates to, or `NONE`; likewise the memos below.
-    pub forced: u32,
-    pub whnf_core: u32,
-    pub whnf: u32,
-    pub ty: u32,
-    /// What a delta-reducible neutral unfolds to.
-    pub delta: u32,
+    w: [u32; 4],
 }
 
 const HAS_FVAR: u32 = 1;
@@ -219,39 +219,224 @@ const WHNF_NORMAL: u32 = 8;
 const THUNK: u32 = 16;
 const FLAG_BITS: u32 = 8;
 const FLAG_MASK: u32 = (1 << FLAG_BITS) - 1;
+const _: () = assert!(size_of::<Rec>() == 16 && size_of::<RecLine>() == 64);
+const _: () = assert!(LIMIT <= 1 << (31 - FLAG_BITS));
+
+/// The word of each memo but the type.
+const CHEAP_CORE: usize = 0;
+/// A thunk's forced value or a neutral's unfolding.
+const FORCED_DELTA: usize = 1;
+const WHNF_CORE: usize = 2;
+const WHNF: usize = 3;
 
 impl Rec {
+    /// No memos, and `flags`.
+    #[inline]
+    const fn new(flags: u32) -> Rec {
+        Rec {
+            w: [flags | !FLAG_MASK, u32::MAX, u32::MAX, u32::MAX],
+        }
+    }
+
+    #[inline]
+    fn flags(&self) -> u32 {
+        self.w[0] & FLAG_MASK
+    }
+
+    /// The memo in word `i`, or `NONE`.
+    #[inline(always)]
+    fn get(&self, i: usize) -> u32 {
+        ((self.w[i] as i32) >> FLAG_BITS) as u32
+    }
+
+    /// Set the memo in word `i` to `v` (`NONE` unsets it).
+    #[inline(always)]
+    fn set(&mut self, i: usize, v: u32) {
+        debug_assert!(v < LIMIT || v == NONE);
+        self.w[i] = self.w[i] & FLAG_MASK | v << FLAG_BITS;
+    }
+
     #[inline]
     pub(super) fn cheap_core(&self) -> u32 {
-        (self.flags >> FLAG_BITS).wrapping_sub(1)
+        self.get(CHEAP_CORE)
     }
 
     #[inline]
     pub(super) fn set_cheap_core(&mut self, v: V) {
-        self.flags = (self.flags & FLAG_MASK) | ((v.0 + 1) << FLAG_BITS);
+        self.set(CHEAP_CORE, v.0);
+    }
+
+    /// What a thunk evaluates to, or `NONE` (always, for other values).
+    #[inline]
+    pub fn forced(&self) -> u32 {
+        if self.is_thunk() {
+            self.get(FORCED_DELTA)
+        } else {
+            NONE
+        }
+    }
+
+    /// `forced` of a record known to be a thunk's.
+    #[inline]
+    pub fn thunk_forced(&self) -> u32 {
+        debug_assert!(self.is_thunk());
+        self.get(FORCED_DELTA)
+    }
+
+    /// Note what a thunk evaluates to.
+    #[inline]
+    pub fn set_thunk_forced(&mut self, v: V) {
+        debug_assert!(self.is_thunk());
+        self.set(FORCED_DELTA, v.0);
+    }
+
+    /// What a delta-reducible neutral unfolds to, or `NONE` (always, for
+    /// a thunk).
+    #[inline]
+    pub fn delta(&self) -> u32 {
+        if self.is_thunk() {
+            NONE
+        } else {
+            self.get(FORCED_DELTA)
+        }
+    }
+
+    /// Note what a neutral unfolds to (for a thunk, nothing).
+    #[inline]
+    pub fn set_delta(&mut self, v: V) {
+        debug_assert!(!self.is_thunk());
+        if !self.is_thunk() {
+            self.set(FORCED_DELTA, v.0);
+        }
+    }
+
+    #[inline]
+    pub fn whnf_core(&self) -> u32 {
+        self.get(WHNF_CORE)
+    }
+
+    #[inline]
+    pub fn set_whnf_core(&mut self, v: V) {
+        self.set(WHNF_CORE, v.0);
+    }
+
+    #[inline]
+    pub fn whnf(&self) -> u32 {
+        self.get(WHNF)
+    }
+
+    #[inline]
+    pub fn set_whnf(&mut self, v: V) {
+        self.set(WHNF, v.0);
+    }
+
+    /// The type: its low, middle and high bytes in the low bytes of the
+    /// last three words, the high one read with its sign.
+    #[inline]
+    pub fn ty(&self) -> u32 {
+        let [_, a, b, c] = self.w;
+        (a & FLAG_MASK)
+            | (b & FLAG_MASK) << FLAG_BITS
+            | ((c as u8 as i8 as i32) << (2 * FLAG_BITS)) as u32
+    }
+
+    #[inline]
+    pub fn set_ty(&mut self, v: V) {
+        debug_assert!(v.0 < LIMIT || v.0 == NONE);
+        for (k, w) in self.w[1..].iter_mut().enumerate() {
+            *w = *w & !FLAG_MASK | (v.0 >> (k as u32 * FLAG_BITS) & FLAG_MASK);
+        }
     }
 
     #[inline]
     pub(super) fn core_normal(&self) -> bool {
-        self.flags & CORE_NORMAL != 0
+        self.flags() & CORE_NORMAL != 0
     }
 
     #[inline]
     pub(super) fn whnf_normal(&self) -> bool {
-        self.flags & WHNF_NORMAL != 0
+        self.flags() & WHNF_NORMAL != 0
     }
 
     #[inline]
     pub(super) fn is_thunk(&self) -> bool {
-        self.flags & THUNK != 0
+        self.flags() & THUNK != 0
+    }
+
+    #[inline]
+    fn has_fvar(&self) -> bool {
+        self.flags() & HAS_FVAR != 0
     }
 
     pub(super) fn set_core_normal(&mut self) {
-        self.flags |= CORE_NORMAL;
+        self.w[0] |= CORE_NORMAL;
     }
 
     pub(super) fn set_whnf_normal(&mut self) {
-        self.flags |= CORE_NORMAL | WHNF_NORMAL;
+        self.w[0] |= CORE_NORMAL | WHNF_NORMAL;
+    }
+}
+
+/// Four records, a cache line.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct RecLine([Rec; 4]);
+
+/// The records of an arena's values, four to a cache line.
+#[derive(Default)]
+struct Recs {
+    lines: Vec<RecLine>,
+    len: usize,
+}
+
+impl Recs {
+    #[inline]
+    fn push(&mut self, r: Rec) {
+        if self.len.is_multiple_of(4) {
+            self.lines.push(RecLine([Rec::new(0); 4]));
+        }
+        let i = self.len;
+        *at_mut(self.all_mut(), i) = r;
+        self.len += 1;
+    }
+
+    /// The records, as one slice.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn all(&self) -> &[Rec] {
+        // SAFETY: a `RecLine` is four `Rec`s with no padding (`repr(C)`,
+        // 64 bytes), so `lines` is `4 * lines.len()` of them in a row.
+        unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast(), 4 * self.lines.len()) }
+    }
+
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn all_mut(&mut self) -> &mut [Rec] {
+        // SAFETY: as `all`.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast(), 4 * self.lines.len())
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> &Rec {
+        debug_assert!(i < self.len, "arena index {i} out of bounds");
+        at(self.all(), i)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, i: usize) -> &mut Rec {
+        debug_assert!(i < self.len, "arena index {i} out of bounds");
+        at_mut(self.all_mut(), i)
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.len = 0;
+    }
+
+    fn capacity(&self) -> usize {
+        self.lines.capacity() * 4
     }
 }
 
@@ -259,7 +444,6 @@ impl Rec {
 /// Past it the evaluating checker gives up on the declaration (by
 /// unwinding with [`OutOfRoom`]) and the substituting one checks it.
 pub(super) const LIMIT: u32 = 1 << 23;
-const _: () = assert!(LIMIT <= u32::MAX >> FLAG_BITS);
 
 /// The most words the spines of one declaration may take.
 const SP_WORDS: usize = 8 << 23;
@@ -279,7 +463,7 @@ pub struct Arena {
     /// The values; what is known about them is in `recs`, apart, so that
     /// probing `vtable` reads only values.
     vals: Vec<Val>,
-    recs: Vec<Rec>,
+    recs: Recs,
     vtable: Table,
 
     /// Spines, each a header followed by one word per elimination.
@@ -374,7 +558,7 @@ impl Arena {
     pub fn new() -> Self {
         Arena {
             vals: Vec::new(),
-            recs: Vec::new(),
+            recs: Recs::default(),
             vtable: Table::new(),
             sps: vec![0],
             projection_pairs: Vec::new(),
@@ -492,32 +676,32 @@ impl Arena {
     /// What is known about `v`.
     #[inline]
     pub fn r(&self, v: V) -> &Rec {
-        at(&self.recs, v.0 as usize)
+        self.recs.get(v.0 as usize)
     }
 
     #[inline]
     pub fn rm(&mut self, v: V) -> &mut Rec {
-        at_mut(&mut self.recs, v.0 as usize)
+        self.recs.get_mut(v.0 as usize)
     }
 
     #[inline]
     pub fn has_fvar(&self, v: V) -> bool {
-        at(&self.recs, v.0 as usize).flags & HAS_FVAR != 0
+        self.recs.get(v.0 as usize).has_fvar()
     }
 
     #[inline]
     pub fn checked(&self, v: V) -> bool {
-        at(&self.recs, v.0 as usize).flags & CHECKED != 0
+        self.recs.get(v.0 as usize).flags() & CHECKED != 0
     }
 
     #[inline]
     pub fn set_checked(&mut self, v: V) {
-        at_mut(&mut self.recs, v.0 as usize).flags |= CHECKED;
+        self.recs.get_mut(v.0 as usize).w[0] |= CHECKED;
     }
 
     #[inline]
     pub fn clear_checked(&mut self, v: V) {
-        at_mut(&mut self.recs, v.0 as usize).flags &= !CHECKED;
+        self.recs.get_mut(v.0 as usize).w[0] &= !CHECKED;
     }
 
     /// `mk(Val::Const(n, l, Sp::NIL))`.
@@ -589,14 +773,7 @@ impl Arena {
             Val::Const(..) => CORE_NORMAL,
             Val::FVar(..) => HAS_FVAR,
         };
-        self.recs.push(Rec {
-            flags,
-            forced: NONE,
-            whnf_core: NONE,
-            whnf: NONE,
-            ty: NONE,
-            delta: NONE,
-        });
+        self.recs.push(Rec::new(flags));
         V(id)
     }
 
@@ -875,7 +1052,7 @@ impl Arena {
                 } else {
                     sps[k - 1] & (HAS_FVAR_BIT | HAS_PROJ_BIT)
                 };
-                let fv = xs.iter().any(|&x| recs[x.0 as usize].flags & HAS_FVAR != 0);
+                let fv = xs.iter().any(|&x| recs.get(x.0 as usize).has_fvar());
                 sps.push((n + xs.len()) as u32 | base | if fv { HAS_FVAR_BIT } else { 0 });
                 // Word by word: spines are short, and a call to copy
                 // memory costs more than the loop.
@@ -909,14 +1086,7 @@ impl Arena {
             Self::neutral_hash(head, at_slice(sps, k + 1, k + 1 + n), &[])
         });
         let fv = matches!(head, Val::FVar(..)) || sps[sp.0 as usize] & HAS_FVAR_BIT != 0;
-        recs.push(Rec {
-            flags: if fv { HAS_FVAR } else { 0 },
-            forced: NONE,
-            whnf_core: NONE,
-            whnf: NONE,
-            ty: NONE,
-            delta: NONE,
-        });
+        recs.push(Rec::new(if fv { HAS_FVAR } else { 0 }));
         V(id)
     }
 
@@ -1094,7 +1264,7 @@ impl Arena {
             out_of_room();
         }
         let p = *at(envs, env.0 as usize);
-        let fv = p.len & HAS_FVAR_BIT != 0 || at(recs, v.0 as usize).flags & HAS_FVAR != 0;
+        let fv = p.len & HAS_FVAR_BIT != 0 || recs.get(v.0 as usize).has_fvar();
         let seg = p.len >> SEG_SHIFT & SEG_MAX;
         let lp = p.len & ENV_LEN_BITS;
         let (start, seg) = if seg != 0 && seg < SEG_MAX && (p.start + seg) as usize == runs.len() {
@@ -1259,6 +1429,96 @@ mod tests {
     thread_local! {
         /// Make every neutral hash the same.
         pub(super) static COLLIDE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Every memo of a record, as `(cheap core, forced, delta, core, whnf, ty)`.
+    fn memos(r: &Rec) -> [u32; 6] {
+        [
+            r.cheap_core(),
+            r.forced(),
+            r.delta(),
+            r.whnf_core(),
+            r.whnf(),
+            r.ty(),
+        ]
+    }
+
+    #[test]
+    fn records_hold_each_memo_apart() {
+        let max = V(LIMIT - 1);
+        for flags in [
+            0,
+            HAS_FVAR | CHECKED | CORE_NORMAL | WHNF_NORMAL,
+            THUNK,
+            THUNK | HAS_FVAR,
+        ] {
+            let mut r = Rec::new(flags);
+            assert_eq!(memos(&r), [NONE; 6]);
+            assert_eq!(r.flags(), flags);
+            let thunk = flags & THUNK != 0;
+            // Each memo alone, at the empty value's neighbours and the ends.
+            for v in [V(0), V(1), V(0x7f_ff00), V(0xff), max] {
+                for k in 0..6 {
+                    let mut r = Rec::new(flags);
+                    match k {
+                        0 => r.set_cheap_core(v),
+                        1 if thunk => r.set_thunk_forced(v),
+                        2 if !thunk => r.set_delta(v),
+                        3 => r.set_whnf_core(v),
+                        4 => r.set_whnf(v),
+                        5 => r.set_ty(v),
+                        _ => continue,
+                    }
+                    let mut want = [NONE; 6];
+                    want[k] = v.0;
+                    assert_eq!(memos(&r), want, "memo {k} = {v:?}, flags {flags}");
+                    assert_eq!(r.flags(), flags);
+                }
+            }
+            // All at once, then unset again.
+            r.set_cheap_core(V(1));
+            if thunk {
+                r.set_thunk_forced(V(2));
+            } else {
+                r.set_delta(V(3));
+            }
+            r.set_whnf_core(V(4));
+            r.set_whnf(max);
+            r.set_ty(V(0x12_3456));
+            r.set_core_normal();
+            let fd = if thunk { [2, NONE] } else { [NONE, 3] };
+            assert_eq!(memos(&r), [1, fd[0], fd[1], 4, max.0, 0x12_3456]);
+            assert_eq!(r.flags(), flags | CORE_NORMAL);
+            r.set_ty(V(NONE));
+            r.set_whnf(V(NONE));
+            assert_eq!(memos(&r), [1, fd[0], fd[1], 4, NONE, NONE]);
+        }
+    }
+
+    #[test]
+    fn a_thunk_is_never_unfolded_nor_a_neutral_forced() {
+        let mut a = Arena::new();
+        let t = a.mk(Val::Thunk(ExprId(1), Env::NIL, Ls::ID));
+        let n = a.mk(Val::Const(NameId(5), LevelList::EMPTY, Sp::NIL));
+        let x = a.mk(Val::Sort(LevelId::ZERO));
+        a.rm(t).set_thunk_forced(x);
+        a.rm(n).set_delta(x);
+        assert_eq!((a.r(t).forced(), a.r(t).delta()), (x.0, NONE));
+        assert_eq!((a.r(n).forced(), a.r(n).delta()), (NONE, x.0));
+    }
+
+    #[test]
+    fn records_lie_four_to_an_aligned_line() {
+        let mut a = Arena::new();
+        for i in 0..9 {
+            a.mk(Val::Nat(i, 0));
+        }
+        assert_eq!(a.recs.len, 9);
+        assert_eq!(a.recs.lines.len(), 3);
+        assert_eq!(a.recs.lines.as_ptr() as usize % 64, 0);
+        a.rm(V(8)).set_whnf(V(7));
+        assert_eq!(a.r(V(8)).whnf(), 7);
+        assert_eq!(a.r(V(7)).whnf(), NONE);
     }
 
     /// `c.(proj #a 0)` and `c a`, made in the order `proj_first` says,

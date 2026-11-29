@@ -202,7 +202,7 @@ impl Nbe<'_> {
     /// The type of a value.
     #[inline]
     pub fn infer_value(&mut self, v: V) -> R<V> {
-        let c = self.a.r(v).ty;
+        let c = self.a.r(v).ty();
         if c != super::val::NONE {
             return Ok(V(c));
         }
@@ -249,7 +249,7 @@ impl Nbe<'_> {
                 self.apply_type(v, t, sp)?
             }
         };
-        self.a.rm(v).ty = r.0;
+        self.a.rm(v).set_ty(r);
         Ok(r)
     }
 
@@ -695,14 +695,14 @@ impl Nbe<'_> {
     fn ikey_ty(&self, k: IKey) -> u32 {
         match k {
             IKey::Memo(i) => self.infer_memo.get(i)[0],
-            IKey::Thunk(t) => self.a.r(t).ty,
+            IKey::Thunk(t) => self.a.r(t).ty(),
         }
     }
 
     fn ikey_set_ty(&mut self, k: IKey, ty: V) {
         match k {
             IKey::Memo(i) => self.infer_memo.set(i, 0, ty.0),
-            IKey::Thunk(t) => self.a.rm(t).ty = ty.0,
+            IKey::Thunk(t) => self.a.rm(t).set_ty(ty),
         }
     }
 

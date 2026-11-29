@@ -55,7 +55,7 @@ impl<'e> Nbe<'e> {
             let c = if cheap_proj {
                 rec.cheap_core()
             } else {
-                rec.whnf_core
+                rec.whnf_core()
             };
             if c != NONE {
                 return Ok(V(c));
@@ -86,7 +86,7 @@ impl<'e> Nbe<'e> {
             if cheap_proj {
                 rec.set_cheap_core(r);
             } else {
-                rec.whnf_core = r.0;
+                rec.set_whnf_core(r);
             }
         }
         Ok(r)
@@ -639,7 +639,7 @@ impl<'e> Nbe<'e> {
 
     pub fn unfold_definition(&mut self, v: V) -> Option<V> {
         let v = self.force(v);
-        let m = self.a.r(v).delta;
+        let m = self.a.r(v).delta();
         if m != NONE {
             return Some(V(m));
         }
@@ -650,7 +650,7 @@ impl<'e> Nbe<'e> {
     /// Take the chosen lazy delta step on a forced value with validated metadata.
     pub(super) fn unfold_cheap(&mut self, v: V, d: &Decl) -> R<V> {
         debug_assert!(!self.a.r(v).is_thunk());
-        let m = self.a.r(v).delta;
+        let m = self.a.r(v).delta();
         let r = if m != NONE {
             V(m)
         } else {
@@ -707,7 +707,7 @@ impl<'e> Nbe<'e> {
                 }
             }
         };
-        self.a.rm(v).delta = r.0;
+        self.a.rm(v).set_delta(r);
         Some(r)
     }
 
@@ -968,7 +968,7 @@ impl<'e> Nbe<'e> {
         if self.a.r(v).whnf_normal() {
             return Ok(v);
         }
-        let c = self.a.r(v).whnf;
+        let c = self.a.r(v).whnf();
         if c != NONE {
             return Ok(V(c));
         }
@@ -989,7 +989,7 @@ impl<'e> Nbe<'e> {
         // environment. Always continue normalizing it there.
         if let Some(reduct) = self.stable_reduct(v) {
             let n = self.whnf_from(reduct, true)?;
-            self.a.rm(v).whnf = n.0;
+            self.a.rm(v).set_whnf(n);
             return Ok(n);
         }
         let start = self.ticks;
@@ -1010,8 +1010,8 @@ impl<'e> Nbe<'e> {
             if rec.whnf_normal() {
                 break t;
             }
-            if rec.whnf != NONE {
-                break V(rec.whnf);
+            if rec.whnf() != NONE {
+                break V(rec.whnf());
             }
             let t_l = if rec.core_normal() {
                 t
@@ -1040,7 +1040,7 @@ impl<'e> Nbe<'e> {
             if first {
                 first = false;
                 if let Some(n) = self.whnf_closed(t_l)? {
-                    self.a.rm(n).whnf = n.0;
+                    self.a.rm(n).set_whnf(n);
                     break n;
                 }
             }
@@ -1050,7 +1050,7 @@ impl<'e> Nbe<'e> {
                 t = n;
                 continue;
             }
-            let m = self.a.r(t_l).delta;
+            let m = self.a.r(t_l).delta();
             if m != NONE {
                 t = V(m);
             } else if let Some(n) = self.unfold_delta(t_l, d, ls, sp) {
@@ -1059,7 +1059,7 @@ impl<'e> Nbe<'e> {
                 break t_l;
             }
         };
-        self.a.rm(v).whnf = n.0;
+        self.a.rm(v).set_whnf(n);
         Ok(n)
     }
 }
