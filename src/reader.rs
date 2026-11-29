@@ -661,13 +661,14 @@ fn finish(
         *m = IdMap::new(0);
     }
     let mut stats = res?;
-    if let Some(b) = st.lazy.take() {
-        st.env.lazy = b.finish(&mut st.env, st.append).map_err(|e| ReadError {
+    let mut pending = match st.lazy.take() {
+        Some(b) => b.finish(&mut st.env, st.append).map_err(|e| ReadError {
             line: 0,
             class: e.class,
             msg: e.msg,
-        })?;
-    }
+        })?,
+        None => None,
+    };
     stats.shared_exprs = st.shared_exprs;
     stats.id_map_bytes = id_map_bytes;
     let mut dup = None;
@@ -676,13 +677,16 @@ fn finish(
         dup = if threads > 1 {
             // The names on a thread of their own, alongside the
             // expressions (on three: see `Exprs::index`), each as on one
-            // thread.
+            // thread; then the lazy values are stored on the names' thread.
             let (names, exprs) = (&mut st.env.names, &mut st.env.exprs);
-            let (n, e) = std::thread::scope(|s| {
-                let n = s.spawn(|| names.index(1));
+            let pending = pending.take();
+            let (n, e, lazy) = std::thread::scope(|s| {
+                let n = s.spawn(|| (names.index(1), pending.map(lazy::Pending::build)));
                 let e = exprs.index(threads);
-                (n.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), e)
+                let (n, lazy) = n.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+                (n, e, lazy)
             });
+            st.env.lazy = lazy;
             match (n, e) {
                 (Err((a, b)), _) => Some((a.0, b.0)),
                 (Ok(()), e) => e.err().map(|(a, b)| (a.0, b.0)),
@@ -697,6 +701,9 @@ fn finish(
             t.elapsed().as_nanos() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+    if let Some(p) = pending {
+        st.env.lazy = Some(p.build());
     }
     Ok(Done {
         env: st.env,

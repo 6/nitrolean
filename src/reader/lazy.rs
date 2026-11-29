@@ -838,8 +838,10 @@ impl Builder {
         Ok(())
     }
 
-    /// The source of the lazy values, once the read is done.
-    pub(super) fn finish(mut self, env: &mut Env, append: bool) -> R<Option<Box<dyn LazyValues>>> {
+    /// The source of the lazy values, once the read is done: what the
+    /// declarations share is interned here, and [`Pending::build`] (which
+    /// needs no environment, and may run alongside the index) does the rest.
+    pub(super) fn finish(mut self, env: &mut Env, append: bool) -> R<Option<Pending>> {
         if self.roots.is_empty() {
             return Ok(None);
         }
@@ -849,7 +851,7 @@ impl Builder {
         #[cfg(not(test))]
         let wide_test = false;
         let wide = env.exprs.len() >= 1 << ID_BITS || wide_test;
-        Ok(Some(Box::new(self.into_stored(wide))))
+        Ok(Some(Pending(self, wide)))
     }
 
     /// The records that values still need, renumbered in order (see
@@ -902,6 +904,17 @@ impl Builder {
             roots,
             starts,
         }
+    }
+}
+
+/// A builder whose records only remain to be stored (see
+/// [`Builder::finish`]), and whether they are wide.
+pub(super) struct Pending(Builder, bool);
+
+impl Pending {
+    /// The lazy values.
+    pub(super) fn build(self) -> Box<dyn LazyValues> {
+        Box::new(self.0.into_stored(self.1))
     }
 }
 
