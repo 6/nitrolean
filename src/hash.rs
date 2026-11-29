@@ -104,6 +104,11 @@ impl Default for Table {
 }
 
 impl Table {
+    /// The slots, for [`crate::huge`].
+    pub fn slots(&self) -> &[u64] {
+        &self.slots
+    }
+
     pub fn new() -> Self {
         Table::with_slots(MIN_SLOTS)
     }
@@ -246,6 +251,11 @@ pub struct Table32<const ID_BITS: u32> {
 }
 
 impl<const ID_BITS: u32> Table32<ID_BITS> {
+    /// The slots, for [`crate::huge`].
+    pub fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+
     const ID_MASK: u32 = (1 << ID_BITS) - 1;
 
     pub fn new() -> Self {

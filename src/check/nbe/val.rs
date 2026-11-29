@@ -334,6 +334,8 @@ pub struct Arena {
     /// Neutrals projected (`neutral_proj`): (neutral, structure, field,
     /// result).
     projs: Box<[[u32; 4]; PROJS]>,
+    /// The huge pages asked for each large table (`advise_huge`).
+    huge: [crate::huge::Advised; 9],
 }
 
 /// The neutral `head` with the spine `sp` in place of its own.
@@ -410,6 +412,7 @@ impl Arena {
             const_seen: table(NONE),
             const_counted: 0,
             projs: table(NONE),
+            huge: Default::default(),
         }
     }
 
@@ -456,6 +459,20 @@ impl Arena {
         self.const_seen.as_flattened_mut().fill(NONE);
         self.const_counted = 0;
         self.projs.as_flattened_mut().fill(NONE);
+    }
+
+    /// Ask for huge pages for what the large tables have written so far.
+    pub fn advise_huge(&mut self) {
+        let [a, b, c, d, e, f, g, h, i] = &mut self.huge;
+        a.advise_slice(&self.vals);
+        b.advise_slice(&self.recs);
+        c.advise_slice(self.vtable.slots());
+        d.advise_slice(&self.sps);
+        e.advise_slice(self.sptable.slots());
+        f.advise_slice(&self.envs);
+        g.advise_slice(&self.env_first);
+        h.advise_slice(self.envtable.slots());
+        i.advise_slice(self.nutable.slots());
     }
 
     pub fn is_empty(&self) -> bool {

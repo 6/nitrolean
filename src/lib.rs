@@ -25,6 +25,7 @@ pub mod compare;
 pub mod env;
 pub mod expr;
 mod hash;
+mod huge;
 mod idmap;
 mod intern;
 pub mod json;

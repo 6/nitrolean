@@ -464,6 +464,7 @@ impl<'e> Nbe<'e> {
             self.a.clear_checked(v);
         }
         self.fresh = self.a.is_empty();
+        self.a.advise_huge();
     }
 
     /// Note that `env2` is `env` with one more binder, of type `dom` in
