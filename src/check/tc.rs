@@ -376,6 +376,75 @@ impl<'e> Tc<'e> {
         r
     }
 
+    /// Check the terms `es`, each a `k`-fold λ (or, with `pi`, Π) over
+    /// the same binder types, as `check` does each: the shared binder
+    /// types once, then each body under them. A term whose first `k`
+    /// binder types differ from the first term's is checked on its own.
+    pub fn check_with_prefix(&mut self, es: &[ExprId], k: usize, pi: bool, ps: &[NameId]) -> R<()> {
+        let saved = self.lparams.replace(ps.to_vec());
+        let r = self.check_with_prefix_in(es, k, pi);
+        self.lparams = saved;
+        r
+    }
+
+    fn check_with_prefix_in(&mut self, es: &[ExprId], k: usize, pi: bool) -> R<()> {
+        let binder = |tc: &Self, e: ExprId| match tc.st.node(e) {
+            ExprNode::Lam(bi, n, t, b) if !pi => Some((bi, n, t, b)),
+            ExprNode::Pi(bi, n, t, b) if pi => Some((bi, n, t, b)),
+            _ => None,
+        };
+        // The binders of the first term, and each term's body past them.
+        let mut prefix = Vec::with_capacity(k);
+        let mut bodies = Vec::with_capacity(es.len());
+        if let Some(&first) = es.first() {
+            let mut e = first;
+            for _ in 0..k {
+                let Some((bi, n, t, b)) = binder(self, e) else {
+                    break;
+                };
+                prefix.push((bi, n, t));
+                e = b;
+            }
+        }
+        for &e0 in es {
+            let mut e = e0;
+            let mut same = prefix.len() == k;
+            for &(_, _, t) in &prefix {
+                match binder(self, e) {
+                    Some((_, _, t2, b)) if same && t2 == t => e = b,
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if same {
+                bodies.push(e);
+            } else {
+                self.infer_core(e0, false)?;
+            }
+        }
+        if bodies.is_empty() {
+            return Ok(());
+        }
+        let mut fvars = Vec::with_capacity(k);
+        for &(bi, n, t) in &prefix {
+            let d = self.st.instantiate_rev(t, &fvars);
+            let s = self.infer_core(d, false)?;
+            self.ensure_sort(s)?;
+            let fv = self.push_local(n, d, None, bi);
+            fvars.push(fv);
+        }
+        for b in bodies {
+            let body = self.st.instantiate_rev(b, &fvars);
+            let s = self.infer_core(body, false)?;
+            if pi {
+                self.ensure_sort(s)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn infer_core(&mut self, e: ExprId, infer_only: bool) -> R<ExprId> {
         if self.st.has_loose_bvars(e) {
             return err("type checker does not support loose bound variables");
