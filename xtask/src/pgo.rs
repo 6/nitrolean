@@ -5,6 +5,10 @@
 //! toolchain's `llvm-profdata` (`rustup component add llvm-tools`), and
 //! builds `target/release/nitrolean` with the merged profile. The profile is
 //! also left in `target/pgo/nitrolean.profdata`, for `--use` on a later build.
+//! Training is deterministic: the profile holds only the training runs (not
+//! the build scripts' and proc macros' runs during the instrumented build),
+//! which run with address randomization off, and the same tree gives the
+//! same profile and binary on every build.
 //!
 //! Good training sets are the exports of Lean's `Init` and `Std` (the
 //! arena's `init` and `std` tests); a prefix of an export (whole lines,
@@ -72,6 +76,16 @@ enum BoltProfile {
     Instrument,
 }
 
+/// The block counts from which LLVM takes code as hot and as cold. LLVM
+/// derives them from the profile's summary, which the build scripts and
+/// proc macros used to enter when the instrumented build ran them (on a
+/// fresh target directory only): these are the counts that fresh builds
+/// gave, now fixed, as the training profile holds nitrolean's runs alone.
+const SUMMARY_FLAGS: &[&str] = &[
+    "-Cllvm-args=-profile-summary-hot-count=1125",
+    "-Cllvm-args=-profile-summary-cold-count=1",
+];
+
 /// llvm-bolt's layout options.
 const BOLT_OPTS: &[&str] = &[
     "-reorder-blocks=ext-tsp",
@@ -102,7 +116,12 @@ pub fn main(a: Args) -> Result<()> {
         bail!("{T}: error: --bolt trains on exports: give some, or --repo");
     }
     log(T, "building target/release/nitrolean with the profile");
-    let mut flags = format!("{} -Cprofile-use={}", a.rustflags, profile.display());
+    let mut flags = format!(
+        "{} -Cprofile-use={} {}",
+        a.rustflags,
+        profile.display(),
+        SUMMARY_FLAGS.join(" ")
+    );
     if bolt.is_some() {
         flags.push_str(" -Clink-arg=-Wl,--emit-relocs");
     }
@@ -327,16 +346,49 @@ fn train(root: &Path, dir: &Path, a: &Args) -> Result<PathBuf> {
     let flags = format!("{} -Cprofile-generate={}", a.rustflags, raw.display());
     let gen_dir = dir.join("gen");
     run(&mut cargo_build(root, &flags, Some(&gen_dir)))?;
+    // The flags instrument the build scripts and proc macros too, and
+    // they record profiles while the build runs them: only on a build
+    // that compiles them anew, so they would make the profile depend on
+    // what the target directory held before.
+    fs::remove_dir_all(&raw).with_context(|| format!("{}: cannot remove", raw.display()))?;
+    fs::create_dir_all(&raw)?;
     let bin = gen_dir.join("release/nitrolean");
     for e in &exports(root, dir, a)? {
         log(T, &format!("training on {}", e.display()));
-        train_run(Command::new(&bin), &bin, e)?;
+        let mut cmd = Command::new(&bin);
+        fixed_layout(&mut cmd);
+        train_run(cmd, &bin, e)?;
     }
     let merged = dir.join("nitrolean.profdata");
     let mut cmd = Command::new(profdata);
     cmd.args(["merge", "-o"]).arg(&merged).arg(&raw);
     run(&mut cmd)?;
     Ok(merged)
+}
+
+/// Runs `cmd` with address space layout randomization off, where the
+/// system allows it. The profile of an indirect call records its targets
+/// by address, and those outside the instrumented code have no name to
+/// merge them by: with random addresses, the runs appended to one profile
+/// give a different set of such targets each time.
+fn fixed_layout(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only an async-signal-safe system call between fork and
+        // exec. If the system refuses, the run keeps random addresses.
+        unsafe {
+            cmd.pre_exec(|| {
+                let cur = libc::personality(0xffff_ffff);
+                if cur != -1 {
+                    libc::personality((cur | libc::ADDR_NO_RANDOMIZE) as libc::c_ulong);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// The repository's training exports: `tests/kernel`'s, and the prefix of
@@ -369,6 +421,17 @@ fn cargo_build(root: &Path, flags: &str, target_dir: Option<&Path>) -> Command {
     cmd.current_dir(root)
         .args(["build", "--release", "--locked", "--package", "nitrolean"])
         .env("RUSTFLAGS", all);
+    // mimalloc's C sources hold the time they were compiled (`__DATE__`,
+    // `__TIME__`); the C compiler takes this time instead, so that builds
+    // of the same commit give the same binary (and build ID, which the
+    // profile records).
+    if std::env::var_os("SOURCE_DATE_EPOCH").is_none() {
+        let mut git = Command::new("git");
+        git.current_dir(root).args(["log", "-1", "--format=%ct"]);
+        if let Ok(t) = output(&mut git) {
+            cmd.env("SOURCE_DATE_EPOCH", t.trim());
+        }
+    }
     if let Some(d) = target_dir {
         cmd.arg("--target-dir").arg(d);
     }

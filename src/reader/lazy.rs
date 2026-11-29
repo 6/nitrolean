@@ -21,7 +21,8 @@
 
 use std::cell::RefCell;
 
-use hashbrown::HashMap;
+// hashbrown's maps with its default hash, seeded the same on every run.
+type HashMap<K, V> = hashbrown::HashMap<K, V, crate::hash::FixedFold>;
 
 use super::{Fail, R};
 use crate::env::{Env, LAZY_BASE, LazyValues, TermSink};

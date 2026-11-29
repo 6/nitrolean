@@ -8,7 +8,8 @@
 //! contain metadata (`State::mdata`), and record a failure in
 //! `Env::mdata_errors` (or `Env::mdata_types`) for the checker to report.
 
-use hashbrown::HashSet;
+// hashbrown's maps with its default hash, seeded the same on every run.
+type HashSet<K> = hashbrown::HashSet<K, crate::hash::FixedFold>;
 
 use super::{R, RawExpr, State};
 use crate::env::DeclKind;
@@ -207,7 +208,7 @@ impl State {
                         e = f;
                     }
                     ps.reverse();
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     return Ok(ps[..np].iter().any(|&p| self.mentions(p, names, &mut seen)));
                 }
                 _ => return Ok(false),
@@ -219,7 +220,7 @@ impl State {
     /// `consume_type_annotations` takes off a binder's type.
     fn mentions_annotation(&self, e: ExprId) -> bool {
         let mut stack = vec![e];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(e) = stack.pop() {
             if !seen.insert(e) {
                 continue;
