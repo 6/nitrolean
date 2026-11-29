@@ -807,7 +807,7 @@ fn cmd_seed_corpus() {
     walk(&root().join("corpus/exports"), &mut files);
     walk(&root().join("tests/kernel/exports"), &mut files);
     if files.is_empty() {
-        eprintln!("seed-corpus: no exports found; run scripts/fetch-corpus.sh");
+        eprintln!("seed-corpus: no exports found; run cargo xtask fetch-corpus");
     }
     for f in &files {
         let size = fs::metadata(f).unwrap().len();

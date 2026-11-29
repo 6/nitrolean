@@ -29,14 +29,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
-        run: |
-          if [ "$EVENT" = pull_request ]; then
-            cargo xtask public-check "$PR_BASE..$PR_HEAD"
-          elif [ -n "${BEFORE//0/}" ] && git cat-file -e "$BEFORE^{commit}"; then
-            cargo xtask public-check "$BEFORE..$AFTER"
-          else
-            cargo xtask public-check "$AFTER"
-          fi
+        run: cargo xtask ci public-check
       - name: Public-content check self-test
         run: cargo xtask public-check-test
       - name: Format

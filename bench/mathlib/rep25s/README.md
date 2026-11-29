@@ -26,9 +26,9 @@ frozen, so building the slice needs neither the full export nor a seed.
 ## Building it
 
     cargo xtask install-elan --toolchain leanprover/lean4:v4.36.0
-    bench/mathlib/rep25s/build.sh MATHLIB_CHECKOUT OUT.ndjson
+    cargo xtask mathlib rep25s-build MATHLIB_CHECKOUT OUT.ndjson
 
-`build.sh` clones Mathlib at v4.36.0
+`cargo xtask mathlib rep25s-build` (xtask/src/mathlib.rs) clones Mathlib at v4.36.0
 (`fc4f59e577feb1a4956671bc04ac18aaaf8cd842`) unless the checkout is there,
 fetches its prebuilt `.olean` files with `lake exe cache get`, and runs
 `OrderedExport.lean`, which imports Mathlib and exports the listed

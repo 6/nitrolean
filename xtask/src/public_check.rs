@@ -23,6 +23,20 @@ const BOT_TRAILER: &str = "Co-Authored-By: 6[bot] <129682364+6[bot]@users.norepl
 const HOME_PATHS: &str = "/(home|Users)/[A-Za-z0-9_]";
 const IPV4: &str = r"\b([0-9]{1,3}\.){3}[0-9]{1,3}\b";
 
+/// Extensions of script files, refused anywhere in the tree: the repository
+/// holds Rust and Lean, and its tooling is `cargo xtask`.
+const SCRIPT_EXTENSIONS: &[&str] = &[
+    "sh", "bash", "zsh", "ksh", "fish", "csh", "py", "pl", "pm", "rb", "awk", "sed", "tcl", "lua",
+    "ps1", "bat", "cmd",
+];
+
+/// Script files let through all the same: the Lean Kernel Arena's runner,
+/// run with uv, if it is ever kept in the tree (it is not now).
+const ALLOWED_SCRIPTS: &[&str] = &[];
+
+/// The most lines a workflow step's `run:` may have.
+pub const MAX_RUN_LINES: usize = 3;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// Check the tree only, not commit messages.
@@ -161,6 +175,18 @@ pub fn check(dir: &Path, range: Option<&str>) -> Result<Report> {
         {
             errors.push(format!("build artifact: {f}"));
             continue;
+        }
+        if let Some(why) = script_kind(&f, &p) {
+            errors.push(format!("script: {f} ({why}; tooling goes in cargo xtask)"));
+        }
+        if is_workflow(&f)
+            && let Ok(text) = fs::read_to_string(&p)
+        {
+            for (line, n) in long_run_blocks(&text) {
+                errors.push(format!(
+                        "workflow run block of {n} lines: {f}:{line} (at most {MAX_RUN_LINES}; move the logic into cargo xtask)"
+                    ));
+            }
         }
         let size = md.len();
         if size > 0 && !text.contains(&f) && !allowed(&f) {
@@ -434,7 +460,137 @@ fn self_test_in(tmp: &Path) -> Result<usize> {
     t.g(&["add", "big-allowed.txt"])?;
     t.expect_pass("allowlisted file over 1 MB")?;
 
+    t.plant("tools/run.sh", "echo hi")?;
+    t.expect_fail(".sh file", "script: tools/run.sh (.sh file")?;
+
+    t.plant("tools/x.py", "print(1)")?;
+    t.expect_fail(".py file", "script: tools/x.py (.py file")?;
+
+    t.plant("tools/x.PL", "1;")?;
+    t.expect_fail(".PL file", "script: tools/x.PL (.pl file")?;
+
+    t.plant("tools/run", "#!/usr/bin/env bash\necho hi")?;
+    t.expect_fail("#! file", "script: tools/run (#! first line")?;
+
+    t.write("tools/untracked", "#!/bin/sh\n")?;
+    t.expect_fail(
+        "untracked #! file",
+        "script: tools/untracked (#! first line",
+    )?;
+
+    t.plant("src/lib.rs", "#![allow(dead_code)]\nfn f() {}")?;
+    t.expect_pass("Rust inner attribute")?;
+
+    t.plant("x/A.lean", "#!lean\ndef a := 1")?;
+    t.expect_pass("Lean file starting with #!")?;
+
+    let step = |body: &str| {
+        format!(
+            "jobs:\n  a:\n    steps:\n      - name: x\n        run: |\n{body}      - run: cargo xtask selfcheck\n"
+        )
+    };
+    t.plant(
+        ".github/workflows/w.yml",
+        &step("          a\n          b\n\n          c\n"),
+    )?;
+    t.expect_pass("workflow run block of 3 lines")?;
+
+    t.plant(
+        ".github/workflows/w.yml",
+        &step("          a\n          b\n          c\n          d\n"),
+    )?;
+    t.expect_fail(
+        "workflow run block of 4 lines",
+        "workflow run block of 4 lines: .github/workflows/w.yml:5",
+    )?;
+
+    t.plant(
+        ".github/actions/x/action.yml",
+        "runs:\n  steps:\n    - shell: bash\n      run: >-\n        a\n        b\n        c\n        d\n",
+    )?;
+    t.expect_fail(
+        "action run block of 4 lines",
+        "workflow run block of 4 lines: .github/actions/x/action.yml:4",
+    )?;
+
+    t.plant(
+        ".github/workflows/w.yml",
+        "jobs:\n  a:\n    steps:\n      - run: |\n          a\n          b\n          c\n          d\n",
+    )?;
+    t.expect_fail(
+        "list-item run block of 4 lines",
+        "workflow run block of 4 lines: .github/workflows/w.yml:4",
+    )?;
+
     Ok(t.failures)
+}
+
+/// Why the file at `rel` (read at `path`) is a script, if it is one: by its
+/// extension, or by a `#!` first line outside Rust and Lean sources (whose
+/// `#![...]` and `#!` lines are their own syntax).
+fn script_kind(rel: &str, path: &Path) -> Option<String> {
+    if ALLOWED_SCRIPTS.contains(&rel) {
+        return None;
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    if let Some((_, ext)) = name.rsplit_once('.') {
+        let ext = ext.to_ascii_lowercase();
+        if SCRIPT_EXTENSIONS.contains(&ext.as_str()) {
+            return Some(format!(".{ext} file"));
+        }
+        if ext == "rs" || ext == "lean" {
+            return None;
+        }
+    }
+    let mut head = [0u8; 2];
+    let n = fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+        .unwrap_or(0);
+    (n == 2 && &head == b"#!").then(|| "#! first line".to_string())
+}
+
+/// Whether `rel` is a GitHub workflow or composite action.
+fn is_workflow(rel: &str) -> bool {
+    let yaml = rel.ends_with(".yml") || rel.ends_with(".yaml");
+    yaml && (rel.starts_with(".github/workflows/") || rel.starts_with(".github/actions/"))
+}
+
+/// The `run:` blocks of a workflow longer than MAX_RUN_LINES: their line
+/// numbers and lengths. A block scalar (`run: |`, `run: >-`) counts its
+/// non-blank lines, those indented deeper than the key's line.
+pub fn long_run_blocks(text: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start_matches(' ').len();
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let t = l.trim_start_matches(' ');
+        let t = t
+            .strip_prefix("- ")
+            .map(|r| r.trim_start_matches(' '))
+            .unwrap_or(t);
+        let Some(v) = t.strip_prefix("run:") else {
+            continue;
+        };
+        let v = v.split(" #").next().unwrap_or("").trim();
+        if !(v.starts_with('|') || v.starts_with('>')) {
+            continue;
+        }
+        let base = indent(l);
+        let mut n = 0;
+        for m in &lines[i + 1..] {
+            if m.trim().is_empty() {
+                continue;
+            }
+            if indent(m) <= base {
+                break;
+            }
+            n += 1;
+        }
+        if n > MAX_RUN_LINES {
+            out.push((i + 1, n));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
