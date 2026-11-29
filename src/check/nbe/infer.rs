@@ -25,6 +25,10 @@ const SYN_DOM: bool = true;
 /// through a thunk.
 const INFER_MEMO_RANGE: u32 = 32;
 
+/// Applications with at most this many arguments are inferred from a
+/// buffer on the stack (`infer_app`), not the `terms` stack.
+const SHORT_APP: usize = 16;
+
 /// A key of `infer_term`'s memo.
 #[derive(Clone, Copy)]
 enum IKey {
@@ -830,10 +834,41 @@ impl Nbe<'_> {
     }
 
     fn infer_app(&mut self, mut f: ExprId, a: ExprId, env: Env, ls: Ls, infer_only: bool) -> R<V> {
-        // The arguments go on the `terms` stack, which calls below leave
-        // as they found it. Inference reads them back from the top.
+        // The arguments, outermost first, in a local buffer while they fit
+        // (most applications). Inference reads them back from the end.
+        let mut buf = [a; SHORT_APP];
+        let mut argc = 1;
+        let head = loop {
+            match self.st.node(f) {
+                ExprNode::App(g, a) => {
+                    if argc == SHORT_APP {
+                        return self.infer_app_long(f, &buf, env, ls, infer_only);
+                    }
+                    buf[argc] = a;
+                    argc += 1;
+                    f = g;
+                }
+                node => break node,
+            }
+        };
+        self.infer_app_args::<false>(f, head, &buf, (0, argc), env, ls, infer_only)
+    }
+
+    /// `infer_app` of an application with more than `SHORT_APP`
+    /// arguments: `outer` are its first ones read, outermost first, and `f`
+    /// applied to the rest is left. The arguments go on the `terms` stack,
+    /// which calls below leave as they found it.
+    #[inline(never)]
+    fn infer_app_long(
+        &mut self,
+        mut f: ExprId,
+        outer: &[ExprId; SHORT_APP],
+        env: Env,
+        ls: Ls,
+        infer_only: bool,
+    ) -> R<V> {
         let base = self.terms.len();
-        self.terms.push(a);
+        self.terms.extend_from_slice(outer);
         let head = loop {
             match self.st.node(f) {
                 ExprNode::App(g, a) => {
@@ -843,21 +878,28 @@ impl Nbe<'_> {
                 node => break node,
             }
         };
-        let r = self.infer_app_args(f, head, base, env, ls, infer_only);
+        let end = self.terms.len();
+        let r = self.infer_app_args::<true>(f, head, outer, (base, end), env, ls, infer_only);
         self.terms.truncate(base);
         r
     }
 
-    fn infer_app_args(
+    /// The type of `f` (of node `head`) applied to the arguments
+    /// `base..end`, outermost first: of `buf`, or of the `terms` stack if
+    /// `ON_STACK`.
+    #[allow(clippy::too_many_arguments)]
+    fn infer_app_args<const ON_STACK: bool>(
         &mut self,
         f: ExprId,
         head: ExprNode,
-        base: usize,
+        buf: &[ExprId; SHORT_APP],
+        (base, end): (usize, usize),
         env: Env,
         ls: Ls,
         infer_only: bool,
     ) -> R<V> {
-        let mut k = self.terms.len();
+        let arg = |nbe: &Self, k: usize| if ON_STACK { nbe.terms[k] } else { buf[k] };
+        let mut k = end;
         let mut ft = self.infer_node(f, head, env, ls, infer_only)?;
         while k > base {
             let pi = self.ensure_pi(ft)?;
@@ -869,7 +911,7 @@ impl Nbe<'_> {
                     unreachable!()
                 };
                 k -= 1;
-                let a = self.terms[k];
+                let a = arg(self, k);
                 if !infer_only {
                     self.check_arg(a, env, ls, (d, pi_env, pi_ls), false)?;
                 }
@@ -886,7 +928,7 @@ impl Nbe<'_> {
                     unreachable!()
                 };
                 k -= 1;
-                let a = self.terms[k];
+                let a = arg(self, k);
                 if !infer_only {
                     self.check_arg(a, env, ls, (d, pi_env, pi_ls), SYN_DOM)?;
                 }

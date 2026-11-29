@@ -34,6 +34,10 @@ const EAGER_DIRECT: bool = true;
 /// thunk instead.
 const EAGER_MEMO_RANGE: u32 = 32;
 
+/// Applications with at most this many arguments are evaluated from a
+/// buffer on the stack (`eval_app`), not the `terms` stack.
+const SHORT_APP: usize = 16;
+
 impl Nbe<'_> {
     /// The value of `e` with its loose bound variables given by `env` and
     /// its universe parameters substituted by `ls`. The result is a head
@@ -77,8 +81,79 @@ impl Nbe<'_> {
     #[inline(never)]
     fn eval_app(&mut self, mut f: ExprId, a: ExprId, env: Env, ls: Ls) -> V {
         self.ticks += 1;
+        // The arguments, outermost first, in a local buffer while they fit
+        // (most applications): no stack to grow and shrink.
+        let mut buf = [a; SHORT_APP];
+        let mut argc = 1;
+        let head = loop {
+            match self.st.node(f) {
+                ExprNode::App(g, a) => {
+                    if argc == SHORT_APP {
+                        return self.eval_app_long(f, &buf, env, ls);
+                    }
+                    buf[argc] = a;
+                    argc += 1;
+                    f = g;
+                }
+                n => break n,
+            }
+        };
+        let args = &buf[..argc];
+        if let ExprNode::Const(n, lv) = head {
+            let head_ls = if ls != Ls::ID && self.st.data(f).has_level_param() {
+                ls
+            } else {
+                Ls::ID
+            };
+            if argc > 2 || head_ls == Ls::ID {
+                let lv = if head_ls == Ls::ID {
+                    lv
+                } else {
+                    self.inst_param_list(lv, head_ls)
+                };
+                let mut vals = [V(0); SHORT_APP];
+                let vals = &mut vals[..argc];
+                for (out, &a) in vals.iter_mut().zip(args.iter().rev()) {
+                    *out = self.thunk(a, env, ls);
+                }
+                let r = self.a.neutral_const_expr(f, n, lv, vals);
+                self.debug_check_const_app(n, lv, vals, r);
+                return r;
+            }
+        }
+        // The head as `eval` would, from its node read already.
+        let h = match head {
+            ExprNode::BVar(i) => match self.a.lookup(env, i) {
+                Some(v) => self.force(v),
+                None => self.bottom(Sp::NIL),
+            },
+            ExprNode::Const(n, lv) => {
+                let ls = if ls != Ls::ID && self.st.data(f).has_level_param() {
+                    ls
+                } else {
+                    Ls::ID
+                };
+                self.eval_const(n, lv, ls)
+            }
+            _ => self.eval(f, env, ls),
+        };
+        let vbase = self.vargs.len();
+        for &a in args.iter().rev() {
+            let av = self.thunk(a, env, ls);
+            self.vargs.push(av);
+        }
+        let r = self.apply_n(h, vbase);
+        self.vargs.truncate(vbase);
+        r
+    }
+
+    /// `eval_app` of an application with more than `SHORT_APP` arguments:
+    /// `outer` are its first ones read, outermost first, and `f` applied to
+    /// the rest is left.
+    #[inline(never)]
+    fn eval_app_long(&mut self, mut f: ExprId, outer: &[ExprId; SHORT_APP], env: Env, ls: Ls) -> V {
         let base = self.terms.len();
-        self.terms.push(a);
+        self.terms.extend_from_slice(outer);
         let head = loop {
             match self.st.node(f) {
                 ExprNode::App(g, a) => {
@@ -134,6 +209,7 @@ impl Nbe<'_> {
 
     /// A syntactic constant head is already a neutral. Build its applied
     /// value directly; evaluate the arguments in the same order as eval_app.
+    /// (Applications with at most `SHORT_APP` arguments do so in `eval_app`.)
     #[inline]
     fn eval_const_app(
         &mut self,
@@ -144,20 +220,6 @@ impl Nbe<'_> {
         env: Env,
         ls: Ls,
     ) -> V {
-        let argc = self.terms.len() - base;
-        if argc <= 8 {
-            let mut args = [V(0); 8];
-            let args = &mut args[..argc];
-            for (j, out) in args.iter_mut().enumerate() {
-                let a = *super::val::at(&self.terms, base + argc - j - 1);
-                *out = self.thunk(a, env, ls);
-            }
-            self.terms.truncate(base);
-            let r = self.a.neutral_const_expr(f, n, lv, args);
-            self.debug_check_const_app(n, lv, args, r);
-            return r;
-        }
-
         let vbase = self.vargs.len();
         for k in (base..self.terms.len()).rev() {
             let a = *super::val::at(&self.terms, k);
