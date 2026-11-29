@@ -24,7 +24,7 @@ const EAGER_MEMO: bool = true;
 
 /// Whether `thunk` looks an application, `let` or projection up in the
 /// eager front itself, before the rest (out of line).
-const THUNK_EAGER_FRONT: bool = true;
+const THUNK_EAGER_FRONT: bool = false;
 
 /// Whether `eager` remembers in a direct-mapped table only
 /// (`Nbe::eager_direct`), not a growing one.
