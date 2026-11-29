@@ -482,6 +482,19 @@ fn long_exprs(
     exprs::<false>(s, e, ids, txt, out)
 }
 
+/// [`exprs`] for ids of at most 8 digits, in a function of its own so
+/// that the loop gets the registers to itself.
+#[inline(never)]
+fn short_exprs(
+    s: &[u8],
+    e: u64,
+    ids: (u32, u64),
+    txt: u64,
+    out: &mut impl Records,
+) -> (usize, u64, u64) {
+    exprs::<true>(s, e, ids, txt, out)
+}
+
 /// [`exprs`] for any ids, a batch at a time: from `e`, across their
 /// lengths. `ids` is where the last call left off (updated).
 #[inline(always)]
@@ -491,7 +504,7 @@ pub(super) fn all_exprs(s: &[u8], e: u64, ids: &mut Ids, out: &mut impl Records)
         ids.seek(e2);
         let limit = ids.next.min(e2 + BATCH);
         let (n, m, txt) = if ids.len <= 8 {
-            exprs::<true>(&s[pos..], e2, (ids.len, limit), ids.txt, out)
+            short_exprs(&s[pos..], e2, (ids.len, limit), ids.txt, out)
         } else {
             long_exprs(&s[pos..], e2, (ids.len, limit), ids.txt, out)
         };
