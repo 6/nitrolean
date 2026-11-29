@@ -64,7 +64,7 @@ const MANY_BVARS: u64 = 1 << 63;
 const NAMES_KEEP: usize = 1 << 18;
 
 /// Values an arena may hold before it is dropped between declarations.
-const KEEP_VALUES: usize = 1 << 16;
+const KEEP_VALUES: usize = 1 << 15;
 
 /// Whether closures and thunks hold holes at the entries their terms do
 /// not read (`prune`).
@@ -92,6 +92,12 @@ const PRUNES: usize = 1 << 12;
 /// Closed terms remembered as checked (`checked_closed`) before they are
 /// forgotten.
 const CHECKED_KEEP: usize = 1 << 19;
+
+/// Terms of the environment whose loose bound variables (`bvar_use`) are
+/// remembered between declarations before the map is dropped: past this
+/// it held some 30 MB more on Mathlib at 4 jobs (some 16 MB at one), for
+/// hits that walking the terms again makes up at little cost.
+const BVAR_USE_KEEP: usize = 1 << 16;
 
 /// Whether open terms are remembered as checked too, keyed by the binder
 /// types they were checked under (`ctx_of`).
@@ -426,6 +432,9 @@ impl<'e> Nbe<'e> {
         );
         self.end_scopes();
         self.st.reset_nat_unfold_work();
+        if self.bvar_use.len() > BVAR_USE_KEEP {
+            self.bvar_use = IdMap::default();
+        }
         if self.a.len() > KEEP_VALUES
             || (self.cache_share != usize::MAX && self.kept_bytes() > self.cache_share)
             || self.st.local_exprs() > KEEP_VALUES + self.name_exprs + self.read_exprs
