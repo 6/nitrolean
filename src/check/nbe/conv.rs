@@ -1184,7 +1184,7 @@ const SYN_BUDGET: u32 = 1 << 10;
 /// Common binders and the extra binders on either side of a term comparison.
 /// Every extra binder was entered by a mixed comparison within SYN_BUDGET.
 #[derive(Clone, Copy)]
-struct SynDepth(u64);
+pub(super) struct SynDepth(u64);
 
 impl SynDepth {
     const ZERO: Self = Self(0);
@@ -1219,6 +1219,25 @@ impl SynDepth {
     fn under_binder(self) -> Self {
         Self(self.0 + 1)
     }
+}
+
+/// What `syn_eq_t` does once a pair of subterms is found equal (or not:
+/// then only `Memo` is done, and the comparison fails).
+#[derive(Clone, Copy)]
+pub(super) enum SynK {
+    /// Remember the result for the application pair (slot, left term,
+    /// right term, common depth) in `syn_t`.
+    Memo(u32, crate::expr::ExprId, crate::expr::ExprId, u32),
+    /// Go on along the application heads `f_l` and `f_r`.
+    Apps(crate::expr::ExprId, crate::expr::ExprId, SynDepth),
+    /// Compare this pair next.
+    Then(crate::expr::ExprId, crate::expr::ExprId, SynDepth),
+}
+
+/// The outcome of one step of `syn_eq_t`.
+enum SynStep {
+    Done(bool),
+    Next(crate::expr::ExprId, crate::expr::ExprId, SynDepth),
 }
 
 impl Nbe<'_> {
@@ -1331,6 +1350,11 @@ impl Nbe<'_> {
     /// bound variable below `d` must be the same on both sides, one below
     /// `k_l` (or `k_r`) but not `d` has no counterpart, and one above is a
     /// value of the environment.
+    ///
+    /// The pairs of subterms are compared in a loop, in the order and with
+    /// the charges of a recursive walk: what is left to do after a pair is
+    /// kept on `syn_stack` (above where this call found it), and a pair's
+    /// result is handed to the step that waits for it.
     #[allow(clippy::too_many_arguments)]
     fn syn_eq_t(
         &mut self,
@@ -1343,6 +1367,77 @@ impl Nbe<'_> {
         depth: SynDepth,
         budget: &mut u32,
     ) -> bool {
+        let base = self.syn_stack.len();
+        let (mut t_l, mut t_r, mut depth) = (t_l, t_r, depth);
+        loop {
+            let mut r = match self.syn_eq_t_step(t_l, e_l, l_l, t_r, e_r, l_r, depth, budget) {
+                SynStep::Next(a, b, k) => {
+                    (t_l, t_r, depth) = (a, b, k);
+                    continue;
+                }
+                SynStep::Done(r) => r,
+            };
+            // Hand `r` down the steps waiting for it.
+            loop {
+                let n = self.syn_stack.len();
+                if n == base {
+                    return r;
+                }
+                let k = *super::val::at(&self.syn_stack, n - 1);
+                match k {
+                    SynK::Memo(i, m_l, m_r, d) => {
+                        if r || *budget > 0 {
+                            self.syn_t[i as usize] =
+                                [m_l.0, e_l.0, l_l.0, m_r.0, e_r.0, l_r.0, d, r as u32];
+                        }
+                    }
+                    SynK::Apps(f_l, f_r, k) if r => {
+                        // Along paired application heads: the next
+                        // arguments (the step kept in place), or the heads
+                        // (the step done). Identical prefixes go through
+                        // the term ID shortcut, which also checks the
+                        // context they use.
+                        if f_l != f_r
+                            && *budget != 0
+                            && let (ExprNode::App(g_l, b_l), ExprNode::App(g_r, b_r)) =
+                                (self.st.node(f_l), self.st.node(f_r))
+                        {
+                            *budget -= 1;
+                            self.syn_stack[n - 1] = SynK::Apps(g_l, g_r, k);
+                            (t_l, t_r, depth) = (b_l, b_r, k);
+                        } else {
+                            self.syn_stack.truncate(n - 1);
+                            (t_l, t_r, depth) = (f_l, f_r, k);
+                        }
+                        break;
+                    }
+                    SynK::Then(a, b, k) if r => {
+                        self.syn_stack.truncate(n - 1);
+                        (t_l, t_r, depth) = (a, b, k);
+                        break;
+                    }
+                    SynK::Apps(..) | SynK::Then(..) => r = false,
+                }
+                self.syn_stack.truncate(n - 1);
+            }
+        }
+    }
+
+    /// One pair of `syn_eq_t`: its result, or the pair to compare next
+    /// (with what then remains pushed on `syn_stack`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn syn_eq_t_step(
+        &mut self,
+        t_l: crate::expr::ExprId,
+        e_l: super::val::Env,
+        l_l: super::val::Ls,
+        t_r: crate::expr::ExprId,
+        e_r: super::val::Env,
+        l_r: super::val::Ls,
+        depth: SynDepth,
+        budget: &mut u32,
+    ) -> SynStep {
         let d = depth.common();
         let aligned = depth.aligned();
         if t_l == t_r {
@@ -1352,7 +1447,7 @@ impl Nbe<'_> {
                 // Only shared binders matter when the term is closed
                 // over the rest of either context.
                 if range <= d || (aligned && e_l == e_r) {
-                    return true;
+                    return SynStep::Done(true);
                 }
                 if aligned && range <= 63 && *budget > 0 {
                     let used = if range <= ExprData::USED_LOW {
@@ -1362,18 +1457,19 @@ impl Nbe<'_> {
                     };
                     if used & super::MANY_BVARS == 0 {
                         *budget -= 1;
-                        return self.syn_eq_env(e_l, e_r, used >> d, budget);
+                        return SynStep::Done(self.syn_eq_env(e_l, e_r, used >> d, budget));
                     }
                 }
             }
         }
         if *budget == 0 {
-            return false;
+            return SynStep::Done(false);
         }
+        let (n_l, n_r) = (self.st.node(t_l), self.st.node(t_r));
         // Terms are DAGs: remember what was compared at the same depth.
         if aligned
-            && let ExprNode::App(f_l, a_l) = self.st.node(t_l)
-            && let ExprNode::App(f_r, a_r) = self.st.node(t_r)
+            && let ExprNode::App(f_l, a_l) = n_l
+            && let ExprNode::App(f_r, a_r) = n_r
         {
             let key = [t_l.0, e_l.0, l_l.0, t_r.0, e_r.0, l_r.0, d];
             let h = crate::hash::hash2(
@@ -1387,55 +1483,14 @@ impl Nbe<'_> {
             let i = (h >> 52) as usize & (super::SYN_T - 1);
             let s = self.syn_t[i];
             if s[..7] == key {
-                return s[7] != 0;
+                return SynStep::Done(s[7] != 0);
             }
             *budget -= 1;
-            let r = self.syn_eq_t_apps(f_l, a_l, e_l, l_l, f_r, a_r, e_r, l_r, depth, budget);
-            if r || *budget > 0 {
-                let mut e = [0; 8];
-                e[..7].copy_from_slice(&key);
-                e[7] = r as u32;
-                self.syn_t[i] = e;
-            }
-            return r;
+            self.syn_stack.push(SynK::Memo(i as u32, t_l, t_r, d));
+            self.syn_stack.push(SynK::Apps(f_l, f_r, depth));
+            return SynStep::Next(a_l, a_r, depth);
         }
-        self.syn_eq_t_node(t_l, e_l, l_l, t_r, e_r, l_r, depth, budget)
-    }
-
-    /// Compare arguments as we follow paired application heads. The caller
-    /// can memoize the outer pair. Identical prefixes go through the term ID
-    /// shortcut, which also checks the context they use.
-    #[allow(clippy::too_many_arguments)]
-    fn syn_eq_t_apps(
-        &mut self,
-        mut f_l: crate::expr::ExprId,
-        mut a_l: crate::expr::ExprId,
-        e_l: Env,
-        l_l: super::val::Ls,
-        mut f_r: crate::expr::ExprId,
-        mut a_r: crate::expr::ExprId,
-        e_r: Env,
-        l_r: super::val::Ls,
-        depth: SynDepth,
-        budget: &mut u32,
-    ) -> bool {
-        loop {
-            if !self.syn_eq_t(a_l, e_l, l_l, a_r, e_r, l_r, depth, budget) {
-                return false;
-            }
-            if f_l == f_r || *budget == 0 {
-                break;
-            }
-            let (ExprNode::App(g_l, b_l), ExprNode::App(g_r, b_r)) =
-                (self.st.node(f_l), self.st.node(f_r))
-            else {
-                break;
-            };
-            *budget -= 1;
-            (f_l, a_l) = (g_l, b_l);
-            (f_r, a_r) = (g_r, b_r);
-        }
-        self.syn_eq_t(f_l, e_l, l_l, f_r, e_r, l_r, depth, budget)
+        self.syn_eq_t_node(t_l, n_l, e_l, l_l, t_r, n_r, e_r, l_r, depth, budget)
     }
 
     /// For one term under the same binders and universe substitution, only
@@ -1455,28 +1510,30 @@ impl Nbe<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn syn_eq_t_node(
         &mut self,
         t_l: crate::expr::ExprId,
+        n_l: ExprNode,
         e_l: super::val::Env,
         l_l: super::val::Ls,
         t_r: crate::expr::ExprId,
+        n_r: ExprNode,
         e_r: super::val::Env,
         l_r: super::val::Ls,
         depth: SynDepth,
         budget: &mut u32,
-    ) -> bool {
+    ) -> SynStep {
         *budget -= 1;
-        let (n_l, n_r) = (self.st.node(t_l), self.st.node(t_r));
         let d = depth.common();
         match (n_l, n_r) {
             (ExprNode::BVar(i), ExprNode::BVar(j)) => {
                 if i < d || j < d {
-                    return i == j;
+                    return SynStep::Done(i == j);
                 }
                 let k_l = depth.left_total();
                 if i < k_l || *budget == 0 {
-                    return false;
+                    return SynStep::Done(false);
                 }
                 let k_r = depth.right_total();
                 let left = i - k_l;
@@ -1494,33 +1551,33 @@ impl Nbe<'_> {
                 let slot = &mut self.syn_bvars[index];
                 if key != 0 && *slot == key {
                     *budget -= 1;
-                    return true;
+                    return SynStep::Done(true);
                 }
                 let Some(x) = self.a.lookup(e_l, left) else {
-                    return false;
+                    return SynStep::Done(false);
                 };
                 // Charge for the right variable as in the mixed comparison.
                 *budget -= 1;
                 if j < k_r {
-                    return false;
+                    return SynStep::Done(false);
                 }
                 let Some(y) = self.a.lookup(e_r, right) else {
-                    return false;
+                    return SynStep::Done(false);
                 };
                 if x == y {
                     if key != 0 {
                         *slot = key;
                     }
-                    return true;
+                    return SynStep::Done(true);
                 }
-                return self.syn_eq_v(x, y, budget);
+                return SynStep::Done(self.syn_eq_v(x, y, budget));
             }
             (ExprNode::BVar(i), _) if i >= d => {
                 let k_l = depth.left_total();
                 if i < k_l {
-                    return false;
+                    return SynStep::Done(false);
                 }
-                return match self.a.lookup(e_l, i - k_l) {
+                return SynStep::Done(match self.a.lookup(e_l, i - k_l) {
                     Some(x) => self.syn_eq_vt_loaded(
                         x,
                         t_r,
@@ -1532,14 +1589,14 @@ impl Nbe<'_> {
                         false,
                     ),
                     None => false,
-                };
+                });
             }
             (_, ExprNode::BVar(j)) if j >= d => {
                 let k_r = depth.right_total();
                 if j < k_r {
-                    return false;
+                    return SynStep::Done(false);
                 }
-                return match self.a.lookup(e_r, j - k_r) {
+                return SynStep::Done(match self.a.lookup(e_r, j - k_r) {
                     Some(y) => self.syn_eq_vt_loaded(
                         y,
                         t_l,
@@ -1551,29 +1608,33 @@ impl Nbe<'_> {
                         true,
                     ),
                     None => false,
-                };
+                });
             }
             _ => {}
         }
-        match (n_l, n_r) {
+        SynStep::Done(match (n_l, n_r) {
             (ExprNode::App(f_l, a_l), ExprNode::App(f_r, a_r)) => {
-                self.syn_eq_t_apps(f_l, a_l, e_l, l_l, f_r, a_r, e_r, l_r, depth, budget)
+                self.syn_stack.push(SynK::Apps(f_l, f_r, depth));
+                return SynStep::Next(a_l, a_r, depth);
             }
             (ExprNode::Lam(_, _, a_l, b_l), ExprNode::Lam(_, _, a_r, b_r))
             | (ExprNode::Pi(_, _, a_l, b_l), ExprNode::Pi(_, _, a_r, b_r)) => {
-                self.syn_eq_t(a_l, e_l, l_l, a_r, e_r, l_r, depth, budget)
-                    && self.syn_eq_t(b_l, e_l, l_l, b_r, e_r, l_r, depth.under_binder(), budget)
+                self.syn_stack
+                    .push(SynK::Then(b_l, b_r, depth.under_binder()));
+                return SynStep::Next(a_l, a_r, depth);
             }
             (ExprNode::Let(h_l, b_l), ExprNode::Let(h_r, b_r)) => {
                 let (x, y) = (self.st.let_binder(h_l), self.st.let_binder(h_r));
-                self.syn_eq_t(x.ty, e_l, l_l, y.ty, e_r, l_r, depth, budget)
-                    && self.syn_eq_t(x.value, e_l, l_l, y.value, e_r, l_r, depth, budget)
-                    && self.syn_eq_t(b_l, e_l, l_l, b_r, e_r, l_r, depth.under_binder(), budget)
+                self.syn_stack
+                    .push(SynK::Then(b_l, b_r, depth.under_binder()));
+                self.syn_stack.push(SynK::Then(x.value, y.value, depth));
+                return SynStep::Next(x.ty, y.ty, depth);
             }
             (ExprNode::Proj(s_l, i_l, x_l), ExprNode::Proj(s_r, i_r, x_r)) => {
-                s_l == s_r
-                    && i_l == i_r
-                    && self.syn_eq_t(x_l, e_l, l_l, x_r, e_r, l_r, depth, budget)
+                if s_l == s_r && i_l == i_r {
+                    return SynStep::Next(x_l, x_r, depth);
+                }
+                false
             }
             (ExprNode::Const(n_l, ls1), ExprNode::Const(n_r, ls2)) => {
                 n_l == n_r && {
@@ -1590,7 +1651,7 @@ impl Nbe<'_> {
             (ExprNode::NatBig(a), ExprNode::NatBig(b)) => self.st.big(a) == self.st.big(b),
             (ExprNode::Str(a), ExprNode::Str(b)) => a == b,
             _ => false,
-        }
+        })
     }
 
     /// Whether the value `x` is, structurally, the term `t` in `e` under
