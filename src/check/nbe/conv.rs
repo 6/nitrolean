@@ -1216,6 +1216,17 @@ impl SynDepth {
         self.common() + (self.0 >> Self::RIGHT_SHIFT) as u32
     }
 
+    /// The depths in one word of a memo key, if each is below 2^10:
+    /// the common depth alone when no side has extra binders.
+    fn memo_word(self) -> Option<u32> {
+        let (d, l, r) = (
+            self.common(),
+            (self.0 >> 32) as u16 as u32,
+            (self.0 >> Self::RIGHT_SHIFT) as u32,
+        );
+        (d < 1 << 10 && l < 1 << 10 && r < 1 << 10).then_some(d | l << 10 | r << 20)
+    }
+
     fn under_binder(self) -> Self {
         Self(self.0 + 1)
     }
@@ -1466,10 +1477,10 @@ impl Nbe<'_> {
             return SynStep::Done(false);
         }
         let (n_l, n_r) = (self.st.node(t_l), self.st.node(t_r));
-        // Terms are DAGs: remember what was compared at the same depth.
-        if aligned
-            && let ExprNode::App(f_l, a_l) = n_l
+        // Terms are DAGs: remember what was compared at the same depths.
+        if let ExprNode::App(f_l, a_l) = n_l
             && let ExprNode::App(f_r, a_r) = n_r
+            && let Some(d) = depth.memo_word()
         {
             let key = [t_l.0, e_l.0, l_l.0, t_r.0, e_r.0, l_r.0, d];
             let h = crate::hash::hash2(
