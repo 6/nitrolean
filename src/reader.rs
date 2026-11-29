@@ -36,7 +36,7 @@ use crate::env::{
     Block, BlockKind, Decl, DeclKind, Env, Hints, LAZY_BASE, Meta, NameList, QuotKind, RecRule,
     Safety, is_lazy,
 };
-use crate::expr::{BinderInfo, ExprError, ExprId, ExprNode, LetBinder};
+use crate::expr::{BinderInfo, ExprData, ExprError, ExprId, ExprNode, LetBinder};
 use crate::idmap::IdMap;
 use crate::json::{Doc, Member, Tape, Val};
 use crate::level::{LevelId, LevelNode};
@@ -48,6 +48,7 @@ mod fast;
 mod lazy;
 mod mdata;
 mod overlap;
+mod pipe;
 mod run;
 mod scan;
 
@@ -836,25 +837,40 @@ fn map_lines_par(
                 }
             });
         }
+        st.pipe_start(sc);
         let mut lines = Lines::default();
         let mut done = 0;
-        for c in 0..chunks {
-            let Ok(a) = rxs[c % readers].recv() else {
-                break;
-            };
-            for p in &a.pieces {
-                if let Some(r) = &p.run
-                    && st.add_run(&mut lines, r, &a.runs, p.bytes.len())
-                {
-                    continue;
+        // A panic here must not leave the back stage waiting for a
+        // message: drop the pipe (and with it the back stage's channel)
+        // before it unwinds out of the scope.
+        let applied =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ReadError> {
+                for c in 0..chunks {
+                    let Ok(a) = rxs[c % readers].recv() else {
+                        break;
+                    };
+                    for p in &a.pieces {
+                        if let Some(r) = &p.run
+                            && st.add_run(&mut lines, r, &a.runs, p.bytes.len())
+                        {
+                            continue;
+                        }
+                        st.lines_in(&mut lines, &b[p.bytes.start..], p.bytes.len())?;
+                    }
+                    let mut a = a;
+                    a.done = Some((done, a.end));
+                    done = a.end;
+                    pool.lock().unwrap_or_else(|e| e.into_inner()).push(a);
                 }
-                st.lines_in(&mut lines, &b[p.bytes.start..], p.bytes.len())?;
+                Ok(())
+            }));
+        let applied = match applied {
+            Ok(r) => r,
+            Err(panic) => {
+                st.pipe = None;
+                std::panic::resume_unwind(panic);
             }
-            let mut a = a;
-            a.done = Some((done, a.end));
-            done = a.end;
-            pool.lock().unwrap_or_else(|e| e.into_inner()).push(a);
-        }
+        };
         drop(rxs);
         for r in pool.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
             if let Some((from, to)) = r.done.take() {
@@ -862,7 +878,23 @@ fn map_lines_par(
             }
         }
         m.release(done, b.len());
-        st.end_lines(lines)
+        // The back stage's error, if it is of a line before the front
+        // stage's own (or the same one: see `State::pipe_pause`).
+        let back = st.pipe_finish();
+        match (applied, back) {
+            (Err(a), Some((line, f))) if line <= a.line => Err(ReadError {
+                line,
+                class: f.class,
+                msg: f.msg,
+            }),
+            (Err(a), _) => Err(a),
+            (Ok(()), Some((line, f))) => Err(ReadError {
+                line,
+                class: f.class,
+                msg: f.msg,
+            }),
+            (Ok(()), None) => st.end_lines(lines),
+        }
     });
     if let Some(l) = st.lazy.as_deref_mut() {
         l.unshare_done();
@@ -1610,10 +1642,19 @@ struct State {
     /// While a run of lines (see `lazy`) hands a constant line to
     /// [`State::leaf_line`] (with the builder taken out of `lazy`): the
     /// id the line must have, and then its arena id.
-    capture: Option<(u64, Option<u32>)>,
+    capture: Option<(u64, Option<lazy::Leaf>)>,
     /// With `append`: index the names and expressions at the end, on
     /// this many threads.
     index_threads: Option<usize>,
+    /// The back stage of the ordered apply, if there is one (see `pipe`),
+    /// and the error it met that ended it early.
+    pipe: Option<pipe::Pipe>,
+    piped_err: Option<(u64, Fail)>,
+    /// While the back stage has the arena and the declarations: the
+    /// declaration records go to its batch (see `pipe`).
+    recording: bool,
+    /// The number of the line being read.
+    line: u64,
 }
 
 /// The state of [`State::lines`] between blocks of input.
@@ -1727,6 +1768,10 @@ impl State {
             failed: None,
             capture: None,
             index_threads: None,
+            pipe: None,
+            piped_err: None,
+            recording: false,
+            line: 0,
         }
     }
 
@@ -1769,8 +1814,11 @@ impl State {
 
     /// A declaration's term, interned.
     fn root(&mut self, id: u64) -> R<ExprId> {
+        let recording = self.recording;
         match &mut self.lazy {
             None => self.expr(id),
+            // (Recording: the back stage promotes it.)
+            Some(b) if recording && b.has(id) => Ok(ExprId(id as u32)),
             Some(b) if b.has(id) => b.promote(&mut self.env, self.append, id),
             Some(_) => undefined(Table::Expr, id),
         }
@@ -1778,8 +1826,10 @@ impl State {
 
     /// A theorem's value: interned, or with lazy proofs, left for later.
     fn thm_value(&mut self, id: u64) -> R<ExprId> {
+        let recording = self.recording;
         match &mut self.lazy {
             None => self.expr(id),
+            Some(b) if recording && b.has(id) => Ok(ExprId(id as u32)),
             Some(b) if b.has(id) => b.value(id),
             Some(_) => undefined(Table::Expr, id),
         }
@@ -1876,6 +1926,7 @@ impl State {
                 }
             }
             k += 1;
+            self.line = k;
             if l.seen_first {
                 match scan::line(&buf[pos..], &mut l.us, self) {
                     Some((n, true)) => {
@@ -1908,7 +1959,12 @@ impl State {
     /// that the line is read again as any other.
     #[cold]
     #[inline(never)]
-    fn leaf_line(&mut self, id: u64, line: &[u8], us: &mut Vec<u64>) -> Option<(usize, u32)> {
+    fn leaf_line(
+        &mut self,
+        id: u64,
+        line: &[u8],
+        us: &mut Vec<u64>,
+    ) -> Option<(usize, lazy::Leaf)> {
         self.capture = Some((id, None));
         let r = scan::line(line, us, self);
         let got = self.capture.take().and_then(|(_, e)| e);
@@ -2140,6 +2196,12 @@ impl State {
     #[cold]
     #[inline(never)]
     fn eager(&mut self) -> R<()> {
+        if self.pipe.is_some()
+            && let Some(e) = self.pipe_finish()
+        {
+            self.piped_err = Some(e);
+            return Err(Self::back_failed());
+        }
         let Some(b) = self.lazy.take() else {
             return Ok(());
         };
@@ -2193,6 +2255,15 @@ impl State {
     }
 
     fn apply_expr(&mut self, src: Src<'_>, id: u64, node: RawExpr) -> R<()> {
+        let res = self.apply_expr_in(src, id, node);
+        // (A big literal paused the back stage.)
+        if self.pipe.is_some() && !self.recording {
+            self.pipe_resume();
+        }
+        res
+    }
+
+    fn apply_expr_in(&mut self, src: Src<'_>, id: u64, node: RawExpr) -> R<()> {
         if !self.mdata.is_empty() || matches!(node, RawExpr::MData(_)) {
             self.track_mdata(id, node);
         }
@@ -2259,6 +2330,10 @@ impl State {
                 let Some(n) = parse_nat_lit(src.text(a, b)?) else {
                     return bad("expr.natVal must be a string of decimal digits");
                 };
+                if self.pipe.is_some() && u64::try_from(&n).is_err() {
+                    // (A big literal goes in the arena's table.)
+                    self.pipe_pause()?;
+                }
                 self.env.exprs.nat_node(n)?
             }
             RawExpr::Str(a, b) => ExprNode::Str(self.intern_text(src, a, b)?),
@@ -2270,6 +2345,26 @@ impl State {
                 return self.bind(Table::Expr, id, inner.0);
             }
         };
+        if let ExprNode::BVar(i) = node
+            && i >= ExprData::MAX_RANGE
+        {
+            // Rejected at its own line, as `Exprs::append` does, before
+            // the back stage would intern it.
+            return Err(ExprError::BVarTooLarge(i as u64).into());
+        }
+        if self.pipe.is_some()
+            && let Some(p) = self.pending_leaf(&node)
+        {
+            // The back stage interns it.
+            if let Some((_, got)) = &mut self.capture {
+                *got = Some(lazy::Leaf::Pend(p));
+                return Ok(());
+            }
+            if self.lazy.as_deref_mut().expect("lazy").leaf_pending(id, p) {
+                return Ok(());
+            }
+            self.eager()?;
+        }
         let (e, fresh) = if self.append {
             (self.env.exprs.append(node, &self.env.levels)?, true)
         } else {
@@ -2279,7 +2374,7 @@ impl State {
             self.shared_exprs += 1;
         }
         if let Some((_, got)) = &mut self.capture {
-            *got = Some(e.0);
+            *got = Some(lazy::Leaf::Arena(e.0));
             return Ok(());
         }
         if let Some(b) = self.lazy.as_deref_mut() {
@@ -2291,6 +2386,35 @@ impl State {
         self.bind(Table::Expr, id, e.0)
     }
 
+    /// The pending leaf (see `lazy::Pend`) for `node`, if it is a leaf the
+    /// back stage can intern from it.
+    fn pending_leaf(&self, node: &ExprNode) -> Option<lazy::Pend> {
+        let param = |p: bool| if p { lazy::LEAF_PARAM } else { 0 };
+        Some(match *node {
+            ExprNode::BVar(i) => lazy::Pend {
+                flags: lazy::K_BVAR,
+                w: [i, 0, 0],
+            },
+            ExprNode::Sort(l) => lazy::Pend {
+                flags: lazy::K_SORT | param(self.env.levels.has_param(l)),
+                w: [l.0, 0, 0],
+            },
+            ExprNode::Const(n, ls) => lazy::Pend {
+                flags: lazy::K_CONST | param(self.env.levels.list_has_param(ls)),
+                w: [n.0, ls.0, 0],
+            },
+            ExprNode::NatSmall(lo, hi) => lazy::Pend {
+                flags: lazy::K_NAT,
+                w: [lo, hi, 0],
+            },
+            ExprNode::Str(s) => lazy::Pend {
+                flags: lazy::K_STR,
+                w: [s.0, 0, 0],
+            },
+            _ => return None,
+        })
+    }
+
     /// A declaration record: {kind: payload}.
     fn decl_record(&mut self, doc: Doc<'_>, members: &[Member]) -> R<()> {
         if members.len() != 1 {
@@ -2299,6 +2423,25 @@ impl State {
         }
         let m = &members[0];
         let kind = doc.key(m);
+        // With metadata around, the record needs the environment itself.
+        let paused = self.pipe.is_some() && !self.mdata.is_empty();
+        if paused {
+            self.pipe_pause()?;
+        } else if self.recording && self.pipe_failed() {
+            return Err(Self::back_failed());
+        }
+        let res = self.decl_kind(doc, members, kind);
+        if res.is_ok() {
+            self.decl_done();
+        }
+        if paused {
+            self.pipe_resume();
+        }
+        res
+    }
+
+    fn decl_kind(&mut self, doc: Doc<'_>, members: &[Member], kind: &str) -> R<()> {
+        let m = &members[0];
         match kind {
             "axiom" => self.single(doc, m.val, Single::Axiom),
             "def" => self.single(doc, m.val, Single::Def),
@@ -2308,16 +2451,15 @@ impl State {
             "inductive" => self.inductive(doc, m.val),
             "meta" => bad("meta record after the first line"),
             _ => bad(format!("unknown record kind '{kind}'")),
-        }?;
-        if let Some(b) = self.lazy.as_deref_mut() {
-            b.decl_done();
         }
-        Ok(())
     }
 
     /// A theorem or definition the scanner read; the same steps, in the
     /// same order, as [`State::single`].
     fn scanned_decl(&mut self, d: &scan::Decl, us: &[u64]) -> R<()> {
+        if self.recording && self.pipe_failed() {
+            return Err(Self::back_failed());
+        }
         let name = self.name(d.name)?;
         let level_params = self.name_ids(&us[d.level_params.0..d.level_params.1])?;
         let ty = self.root(d.ty)?;
@@ -2346,9 +2488,7 @@ impl State {
             start,
             kind: BlockKind::Single,
         });
-        if let Some(b) = self.lazy.as_deref_mut() {
-            b.decl_done();
-        }
+        self.decl_done();
         Ok(())
     }
 
@@ -2410,6 +2550,11 @@ impl State {
     }
 
     fn push_decl(&mut self, d: Decl) -> R<()> {
+        if self.recording {
+            // The back stage checks and adds it.
+            self.env.decls.push(d);
+            return Ok(());
+        }
         let idx = match u32::try_from(self.env.decls.len()) {
             Ok(i) if i < u32::MAX => i,
             _ => return Err(Overflow("too many declarations").into()),

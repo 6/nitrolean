@@ -28,9 +28,12 @@ use super::{Fail, R};
 use crate::env::{Env, LAZY_BASE, LazyValues, TermSink};
 use crate::expr::{BinderInfo, ExprId, ExprNode, LetBinder};
 use crate::idmap::IdMap;
+use crate::level::{LevelId, LevelList};
 use crate::name::NameId;
-use crate::slab::{Bits, Zeroed};
+use crate::slab::{Bits, Words32, Words64, Zeroed};
 use crate::strings::Overflow;
+use crate::strings::StrId;
+use std::sync::Arc;
 
 // A record: `DONE` and an arena id in the low 32 bits, or a tag (3 bits
 // at `TAG`) and its fields. An application's are its function's export id
@@ -49,6 +52,9 @@ const T_PI: u64 = 2;
 const T_LET: u64 = 3;
 const T_PROJ: u64 = 4;
 const T_ALIAS: u64 = 5;
+/// A leaf (`bvar`, `sort`, `const` or literal) the reader has not interned
+/// yet: its fields are in a side record and its flags (see [`Pend`]).
+const T_LEAF: u64 = 7;
 /// A stored application whose children do not fit [`ID_BITS`]: they are
 /// its side record (see [`Stored`]).
 const T_APPS: u64 = 6;
@@ -56,6 +62,23 @@ const ID_BITS: u32 = 29;
 const ID_MASK: u64 = (1 << ID_BITS) - 1;
 /// The most expression ids the table takes.
 const MAX_IDS: u64 = 1 << ID_BITS;
+
+/// A leaf of a record the reading thread leaves for the stage that adds
+/// to the arena ([`T_LEAF`]): the record's flags (the kind, and whether
+/// the term has level parameters) and its three side words.
+pub(super) struct Pend {
+    pub(super) flags: u64,
+    pub(super) w: [u32; 3],
+}
+
+pub(super) const K_BVAR: u64 = 0;
+pub(super) const K_SORT: u64 = 1;
+pub(super) const K_CONST: u64 = 2;
+pub(super) const K_NAT: u64 = 3;
+pub(super) const K_STR: u64 = 4;
+const LEAF_FLAGS: u64 = 0xf;
+/// Flag bit of a leaf: its level has parameters.
+pub(super) const LEAF_PARAM: u64 = 8;
 
 #[inline(always)]
 fn tag(r: u64) -> u64 {
@@ -115,9 +138,28 @@ impl Node {
     }
 }
 
+/// A table of side records.
+pub(super) trait SideRead {
+    fn at(&self, i: usize) -> u32;
+}
+
+impl SideRead for [u32] {
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        self[i]
+    }
+}
+
+impl SideRead for Words32 {
+    #[inline(always)]
+    fn at(&self, i: usize) -> u32 {
+        self.get(i)
+    }
+}
+
 /// Record `r` (compound, not done, not an alias), decoded.
 #[inline(always)]
-fn decode(side: &[u32], r: u64) -> Node {
+fn decode<S: SideRead + ?Sized>(side: &S, r: u64) -> Node {
     let t = tag(r);
     if t == T_APP {
         return Node::App((r >> ID_BITS & ID_MASK) as u32, (r & ID_MASK) as u32);
@@ -128,26 +170,26 @@ fn decode(side: &[u32], r: u64) -> Node {
         T_LAM | T_PI => Node::Bind {
             pi: t == T_PI,
             bi: bits_bi(flags),
-            name: NameId(side[o]),
-            ty: side[o + 1],
-            body: side[o + 2],
+            name: NameId(side.at(o)),
+            ty: side.at(o + 1),
+            body: side.at(o + 2),
         },
         T_LET => Node::Let {
-            name: NameId(side[o]),
-            ty: side[o + 1],
-            value: side[o + 2],
-            body: side[o + 3],
+            name: NameId(side.at(o)),
+            ty: side.at(o + 1),
+            value: side.at(o + 2),
+            body: side.at(o + 3),
             nondep: flags & 1 != 0,
         },
-        _ => Node::Proj(NameId(side[o]), side[o + 1], side[o + 2]),
+        _ => Node::Proj(NameId(side.at(o)), side.at(o + 1), side.at(o + 2)),
     }
 }
 
 /// A binder record's side record: name, type and body.
 #[inline(always)]
-fn binder_side(side: &[u32], r: u64) -> [u32; 3] {
+fn binder_side<S: SideRead + ?Sized>(side: &S, r: u64) -> [u32; 3] {
     let o = r as u32 as usize;
-    *side[o..].first_chunk().expect("a binder's side record")
+    [side.at(o), side.at(o + 1), side.at(o + 2)]
 }
 
 /// Intern record `n` in `env`, its children's arena ids being `ids` (in
@@ -193,10 +235,22 @@ fn add_node(env: &mut Env, append: bool, node: ExprNode) -> R<u32> {
 }
 
 /// The reader's side of lazy proofs: a record per expression id.
-#[derive(Default)]
 pub(super) struct Builder {
-    recs: Vec<u64>,
-    side: Vec<u32>,
+    /// The records and side records: pushed by the reading thread, and
+    /// (with a back stage, see `reader::pipe`) read and marked done by the
+    /// other, below the count it was told.
+    recs: Arc<Words64>,
+    side: Arc<Words32>,
+    /// Records, and side words, in use.
+    n: usize,
+    sn: usize,
+    /// The most records (ids) the tables take.
+    cap: usize,
+    /// With a back stage: the shared bits are set with atomic updates.
+    shared_bits: bool,
+    /// Leaves among the records below this are interned (see
+    /// [`Builder::roll`]).
+    rolled: usize,
     /// Records from here on came after the last declaration line.
     from: usize,
     /// Per lazy value, its root's export id, and the first record of its
@@ -220,31 +274,63 @@ pub(super) struct Builder {
     done: Option<std::sync::Arc<Bits>>,
     /// Where [`Builder::exprs`] puts records before they join `recs`.
     fresh: Vec<u64>,
+    side_fresh: Vec<u32>,
 }
 
 /// If `c` (a child of a record from `from` on) is a record of an earlier
 /// declaration, not interned: push it to `cands` (an alias too; what it
 /// stands for is looked up when the candidates are promoted).
 #[inline(always)]
-fn note_old(recs: &[u64], from: usize, c: u64, cands: &mut Vec<u32>) {
-    if (c as usize) < from
-        && let Some(&r) = recs.get(c as usize)
-        && r & DONE == 0
-    {
-        cands.push(c as u32);
+fn note_old(recs: &Words64, from: usize, c: u64, cands: &mut Vec<u32>) {
+    if (c as usize) < from {
+        let r = recs.get(c as usize);
+        // (A leaf is interned in its turn, whatever uses it.)
+        if r & DONE == 0 && tag(r) != T_LEAF {
+            cands.push(c as u32);
+        }
     }
 }
 
 impl Builder {
     /// A builder for an export of about `size` bytes.
     pub(super) fn with_capacity(size: u64) -> Self {
-        let mut b = Builder::default();
-        // About one expression per 56 bytes of a real export, and a side
-        // record (3 words) per 8 of them; the space is only reserved, so
-        // a smaller file costs nothing.
-        b.recs.reserve((size / 56).min(MAX_IDS) as usize);
-        b.side.reserve((size / 120).min(u32::MAX as u64) as usize);
-        b
+        // A line is at least 32 bytes, and a side record (3 words) comes
+        // with a line at most; the space is only reserved, so a smaller
+        // file costs nothing. (Without a size: all there can be.) If the
+        // tables do not fit, the reader goes on without lazy proofs.
+        let (recs, side) = if size == 0 {
+            (MAX_IDS as usize, u32::MAX as usize - 4)
+        } else {
+            let lines = (size / 24) as usize + 4096;
+            (
+                lines.min(MAX_IDS as usize),
+                (3 * lines).min(u32::MAX as usize - 4),
+            )
+        };
+        let recs = Words64::new(recs, 4096);
+        let side = Words32::new(side, 4096);
+        let cap = recs.cap().min(MAX_IDS as usize);
+        Builder {
+            recs: Arc::new(recs),
+            side: Arc::new(side),
+            n: 0,
+            sn: 0,
+            cap,
+            shared_bits: false,
+            rolled: 0,
+            from: 0,
+            roots: Vec::new(),
+            starts: Vec::new(),
+            old_roots: Vec::new(),
+            stack: Vec::new(),
+            ids: Default::default(),
+            batch: Vec::new(),
+            side_batch: Vec::new(),
+            cands: Vec::new(),
+            done: None,
+            fresh: Vec::new(),
+            side_fresh: Vec::new(),
+        }
     }
 
     /// The first record of the current declaration, for [`note_old`].
@@ -258,8 +344,8 @@ impl Builder {
     /// [`Builder::unshare_done`].
     pub(super) fn share_done(&mut self, n: usize) -> std::sync::Arc<Bits> {
         let bits = std::sync::Arc::new(Bits::new(n));
-        for (x, &r) in self.recs.iter().enumerate() {
-            if r & DONE != 0 {
+        for x in 0..self.n {
+            if self.recs.get(x) & DONE != 0 {
                 bits.set(x);
             }
         }
@@ -275,20 +361,24 @@ impl Builder {
     #[inline(always)]
     fn mark(&self, x: usize) {
         if let Some(d) = &self.done {
-            d.set(x);
+            if self.shared_bits {
+                d.set_shared(x);
+            } else {
+                d.set(x);
+            }
         }
     }
 
     /// Whether `id` is the next expression id.
     #[inline(always)]
     fn next(&self, id: u64) -> bool {
-        id == self.recs.len() as u64 && id < MAX_IDS
+        id == self.n as u64 && id < self.cap as u64
     }
 
     /// Whether `id` is an expression id seen so far.
     #[inline(always)]
     pub(super) fn has(&self, id: u64) -> bool {
-        id < self.recs.len() as u64
+        id < self.n as u64
     }
 
     /// An application record; false (and nothing added) unless `id` is
@@ -301,8 +391,14 @@ impl Builder {
         let from = self.note_from();
         note_old(&self.recs, from, f, &mut self.cands);
         note_old(&self.recs, from, a, &mut self.cands);
-        self.recs.push(T_APP << TAG | f << ID_BITS | a);
+        self.push_rec(T_APP << TAG | f << ID_BITS | a);
         true
+    }
+
+    #[inline(always)]
+    fn push_rec(&mut self, r: u64) {
+        self.recs.set(self.n, r);
+        self.n += 1;
     }
 
     /// The application and binder lines at the start of `s` (see `run`),
@@ -311,9 +407,11 @@ impl Builder {
     /// and its arena id): how many bytes and lines it took.
     #[inline(never)]
     pub(super) fn exprs(&mut self, s: &[u8], names: u64, leaf: &mut LeafLine<'_>) -> (usize, u64) {
-        let e = self.recs.len() as u64;
+        let e = self.n as u64;
         // Room for as many lines as fit in `s`, at 32 bytes or more each.
-        if e + s.len() as u64 / 32 >= MAX_IDS {
+        let lines = s.len() as u64 / 32;
+        if e + lines >= self.cap as u64 || self.sn as u64 + 3 * lines + 4 >= self.side.cap() as u64
+        {
             return (0, 0);
         }
         if self.batch.is_empty() {
@@ -325,25 +423,81 @@ impl Builder {
             batch: (&mut self.batch[..]).try_into().expect("a batch"),
             side_batch: (&mut self.side_batch[..]).try_into().expect("a batch"),
             sn: 0,
-            o: self.side.len(),
+            o: self.sn,
             recs: &mut self.fresh,
-            side: &mut self.side,
+            side: &mut self.side_fresh,
             names: names.min(u32::MAX as u64),
-            old: &self.recs[..from],
+            old: Some(&self.recs),
+            old_from: from,
             cands: &mut self.cands,
             first: 0,
             done: None,
             leaf: Some(leaf),
         };
         let res = super::run::all_exprs(s, e, &mut self.ids, &mut out);
-        self.recs.extend_from_slice(&self.fresh);
+        self.recs.write(self.n, &self.fresh);
+        self.n += self.fresh.len();
         self.fresh.clear();
+        self.side.write(self.sn, &self.side_fresh);
+        self.sn += self.side_fresh.len();
+        self.side_fresh.clear();
         res
+    }
+
+    /// A builder for the back stage, over the same tables: it reads the
+    /// records below the count it is given ([`Builder::set_len`]) and
+    /// interns them; this one only adds records and leaves them.
+    pub(super) fn back(&mut self) -> Builder {
+        self.shared_bits = true;
+        Builder {
+            recs: self.recs.clone(),
+            side: self.side.clone(),
+            n: self.n,
+            sn: self.sn,
+            cap: self.cap,
+            shared_bits: true,
+            rolled: self.rolled,
+            from: self.from,
+            roots: Vec::new(),
+            starts: Vec::new(),
+            old_roots: Vec::new(),
+            stack: Vec::new(),
+            ids: Default::default(),
+            batch: Vec::new(),
+            side_batch: Vec::new(),
+            cands: Vec::new(),
+            done: self.done.clone(),
+            fresh: Vec::new(),
+            side_fresh: Vec::new(),
+        }
+    }
+
+    /// Exchange what only the back stage uses with the other builder's
+    /// (to give it up or take it back).
+    pub(super) fn swap_back(&mut self, o: &mut Builder) {
+        std::mem::swap(&mut self.roots, &mut o.roots);
+        std::mem::swap(&mut self.starts, &mut o.starts);
+        std::mem::swap(&mut self.old_roots, &mut o.old_roots);
+        std::mem::swap(&mut self.stack, &mut o.stack);
+        std::mem::swap(&mut self.rolled, &mut o.rolled);
+    }
+
+    /// For the back stage: the records below `n` are those to read, those
+    /// from `from` on being the declaration's own.
+    pub(super) fn set_range(&mut self, from: usize, n: usize) {
+        self.from = from;
+        self.n = n;
+    }
+
+    /// How many records there are, and where the current declaration's
+    /// start.
+    pub(super) fn range(&self) -> (usize, usize) {
+        (self.from, self.n)
     }
 
     /// The next expression id.
     pub(super) fn next_id(&self) -> u64 {
-        self.recs.len() as u64
+        self.n as u64
     }
 
     /// Records that [`Runs::take`] read ahead, starting at the next
@@ -361,25 +515,28 @@ impl Builder {
         max_name: u64,
         names: &IdMap,
     ) -> bool {
-        let e = self.recs.len() as u64;
-        let fits = e + recs.len() as u64 <= MAX_IDS
-            && self.side.len() + side.len() <= u32::MAX as usize - 4;
+        let e = self.n as u64;
+        let fits = e + recs.len() as u64 <= self.cap as u64
+            && self.sn + side.len() <= (u32::MAX as usize - 4).min(self.side.cap());
         let names_ok = recs.is_empty() || max_name < names.identity_len().unwrap_or(0);
         if !fits || !names_ok {
             return false;
         }
         // Side offsets move from the run's table to this one.
         // (The sum stays in the low 32 bits: see `fits`.)
-        let shift = (self.side.len() as u64).wrapping_sub(side_from as u64);
-        self.recs.extend(recs.iter().map(|&r| {
+        let shift = (self.sn as u64).wrapping_sub(side_from as u64);
+        for (k, &r) in recs.iter().enumerate() {
             let t = tag(r);
-            if t == T_LAM || t == T_PI {
+            let r = if t == T_LAM || t == T_PI {
                 r.wrapping_add(shift)
             } else {
                 r
-            }
-        }));
-        self.side.extend_from_slice(side);
+            };
+            self.recs.set(self.n + k, r);
+        }
+        self.n += recs.len();
+        self.side.write(self.sn, side);
+        self.sn += side.len();
         // As `note_old`, but for the bits (rather than the records, which
         // are much larger): a record not marked there yet may be done by
         // now; `promote_shared` looks again.
@@ -437,7 +594,8 @@ impl Runs {
             recs: &mut self.recs,
             side: &mut self.side,
             names: u32::MAX as u64,
-            old: &[],
+            old: None,
+            old_from: 0,
             cands: &mut self.cands,
             first: from.min(e),
             done,
@@ -463,14 +621,15 @@ impl Builder {
     /// Push a side record of `fields` with tag `t` and `flags`.
     #[inline(always)]
     fn with_side(&mut self, t: u64, flags: u64, fields: &[u32]) -> bool {
-        let Ok(o) = u32::try_from(self.side.len()) else {
+        let Ok(o) = u32::try_from(self.sn) else {
             return false;
         };
-        if o > u32::MAX - 4 {
+        if o > u32::MAX - 4 || self.sn + fields.len() > self.side.cap() {
             return false;
         }
-        self.side.extend_from_slice(fields);
-        self.recs.push(t << TAG | flags << 32 | o as u64);
+        self.side.write(self.sn, fields);
+        self.sn += fields.len();
+        self.push_rec(t << TAG | flags << 32 | o as u64);
         true
     }
 
@@ -524,9 +683,35 @@ impl Builder {
         if !self.next(id) {
             return false;
         }
-        self.mark(self.recs.len());
-        self.recs.push(DONE | arena as u64);
+        self.mark(self.n);
+        self.push_rec(DONE | arena as u64);
         true
+    }
+
+    /// A leaf not interned yet (see [`Pend`]); as [`Builder::app`].
+    #[inline(always)]
+    pub(super) fn leaf_pending(&mut self, id: u64, p: Pend) -> bool {
+        if !self.next(id) {
+            return false;
+        }
+        let Some(o) = self.pend_side(&p) else {
+            return false;
+        };
+        self.mark(self.n);
+        self.push_rec(T_LEAF << TAG | p.flags << 32 | o as u64);
+        true
+    }
+
+    /// Put leaf `p`'s side record in the side table: its offset.
+    #[inline(always)]
+    fn pend_side(&mut self, p: &Pend) -> Option<u32> {
+        let o = u32::try_from(self.sn).ok()?;
+        if o > u32::MAX - 4 || self.sn + 3 > self.side.cap() {
+            return None;
+        }
+        self.side.write(self.sn, &p.w);
+        self.sn += 3;
+        Some(o)
     }
 
     /// An `mdata` record, standing for `inner`; as [`Builder::app`].
@@ -534,8 +719,9 @@ impl Builder {
         if !self.next(id) || inner >= id {
             return false;
         }
-        let r = self.recs[inner as usize];
-        self.recs.push(if r & DONE != 0 || tag(r) == T_ALIAS {
+        // (The back stage may be marking the record: not copied.)
+        let r = self.recs.get(inner as usize) & !NEEDED;
+        self.push_rec(if r & DONE != 0 || tag(r) == T_ALIAS {
             r
         } else {
             T_ALIAS << TAG | inner
@@ -546,7 +732,7 @@ impl Builder {
     /// `id`, or the id it stands for if it is an alias.
     #[inline(always)]
     fn real(&self, id: u32) -> u32 {
-        let r = self.recs[id as usize];
+        let r = self.recs.get(id as usize);
         // (An alias is never marked done or needed.)
         if r >> TAG == T_ALIAS {
             (r & ID_MASK) as u32
@@ -558,7 +744,7 @@ impl Builder {
     /// The arena id of expression `id`, if it is interned.
     #[inline(always)]
     fn known(&self, id: u32) -> Option<u32> {
-        let r = self.recs[self.real(id) as usize];
+        let r = self.recs.get(self.real(id) as usize);
         (r & DONE != 0).then_some(r as u32)
     }
 
@@ -581,45 +767,48 @@ impl Builder {
     /// for is marked; the alias is unmarked as it is passed.)
     fn promote_recent(&mut self, env: &mut Env, append: bool, i: usize) -> R<ExprId> {
         let from = self.from;
-        let recs = &mut self.recs;
-        recs[i] |= NEEDED;
+        let recs = &*self.recs;
+        recs.set(i, recs.get(i) | NEEDED);
         // Records marked and not yet passed.
         let mut left = 1usize;
         // Mark record `c` if it is recent and not yet marked or done:
         // how many it marked.
-        let mark = |recs: &mut [u64], c: u32| -> usize {
+        let mark = |c: u32| -> usize {
             let c = c as usize;
-            if c >= from && recs[c] & (DONE | NEEDED) == 0 {
-                recs[c] |= NEEDED;
-                1
-            } else {
-                0
+            if c >= from {
+                let r = recs.get(c);
+                if r & (DONE | NEEDED) == 0 {
+                    recs.set(c, r | NEEDED);
+                    return 1;
+                }
             }
+            0
         };
         let mut j = i;
         loop {
-            let r = recs[j];
+            let r = recs.get(j);
             if r & NEEDED != 0 {
                 left -= 1;
                 match tag(r) {
                     T_APP => {
-                        left += mark(recs, (r >> ID_BITS & ID_MASK) as u32);
-                        left += mark(recs, (r & ID_MASK) as u32);
+                        left += mark((r >> ID_BITS & ID_MASK) as u32);
+                        left += mark((r & ID_MASK) as u32);
                     }
                     T_ALIAS => {
-                        left += mark(recs, (r & ID_MASK) as u32);
+                        left += mark((r & ID_MASK) as u32);
                         // Not interned itself: the pass up skips it.
-                        recs[j] = r & !NEEDED;
+                        recs.set(j, r & !NEEDED);
                     }
                     T_LAM | T_PI => {
-                        let [_, ty, body] = binder_side(&self.side, r);
-                        left += mark(recs, ty);
-                        left += mark(recs, body);
+                        let [_, ty, body] = binder_side(&*self.side, r);
+                        left += mark(ty);
+                        left += mark(body);
                     }
+                    T_LEAF => {}
                     _ => {
-                        let (kids, k) = decode(&self.side, r).kids();
+                        let (kids, k) = decode(&*self.side, r).kids();
                         for &c in &kids[..k] {
-                            left += mark(recs, c);
+                            left += mark(c);
                         }
                     }
                 }
@@ -631,7 +820,7 @@ impl Builder {
             j -= 1;
         }
         for x in j..=i {
-            let r = self.recs[x];
+            let r = self.recs.get(x);
             if r & NEEDED == 0 {
                 continue;
             }
@@ -643,7 +832,7 @@ impl Builder {
                     add_node(env, append, ExprNode::App(ExprId(f), ExprId(a)))?
                 }
                 t @ (T_LAM | T_PI) => {
-                    let [name, ty, body] = binder_side(&self.side, r);
+                    let [name, ty, body] = binder_side(&*self.side, r);
                     let ty = ExprId(self.arena_id(env, append, ty)?);
                     let body = ExprId(self.arena_id(env, append, body)?);
                     let (bi, name) = (bits_bi(r >> 32), NameId(name));
@@ -657,8 +846,9 @@ impl Builder {
                         },
                     )?
                 }
+                T_LEAF => self.intern_leaf(env, r)?,
                 _ => {
-                    let n = decode(&self.side, r);
+                    let n = decode(&*self.side, r);
                     let (kids, k) = n.kids();
                     let mut ids = [0u32; 3];
                     for (&c, id) in kids[..k].iter().zip(&mut ids) {
@@ -667,24 +857,24 @@ impl Builder {
                     add(env, append, n, ids)?
                 }
             };
-            self.recs[x] = DONE | id as u64;
+            self.recs.set(x, DONE | id as u64);
             self.mark(x);
         }
-        Ok(ExprId(self.recs[i] as u32))
+        Ok(ExprId(self.recs.get(i) as u32))
     }
 
     /// The arena id of expression `c` (interned by now if it is recent,
     /// else interned here).
     #[inline(always)]
     fn arena_id(&mut self, env: &mut Env, append: bool, c: u32) -> R<u32> {
-        let mut r = self.recs[c as usize];
+        let mut r = self.recs.get(c as usize);
         if r & DONE != 0 {
             return Ok(r as u32);
         }
         let mut c = c;
         if r >> TAG == T_ALIAS {
             c = (r & ID_MASK) as u32;
-            r = self.recs[c as usize];
+            r = self.recs.get(c as usize);
             if r & DONE != 0 {
                 return Ok(r as u32);
             }
@@ -699,31 +889,38 @@ impl Builder {
         stack.push(i);
         let res: R<()> = (|| {
             while let Some(&top) = stack.last() {
-                let r = self.recs[top as usize];
+                let r = self.recs.get(top as usize);
                 if r & DONE != 0 {
                     stack.pop();
                     continue;
                 }
                 let t = tag(r);
+                if t == T_LEAF {
+                    let id = self.intern_leaf(env, r)?;
+                    self.recs.set(top as usize, DONE | id as u64);
+                    self.mark(top as usize);
+                    stack.pop();
+                    continue;
+                }
                 let (kids, k) = match t {
                     T_APP => (
                         [(r >> ID_BITS & ID_MASK) as u32, (r & ID_MASK) as u32, 0],
                         2,
                     ),
                     T_LAM | T_PI => {
-                        let [_, ty, body] = binder_side(&self.side, r);
+                        let [_, ty, body] = binder_side(&*self.side, r);
                         ([ty, body, 0], 2)
                     }
-                    _ => decode(&self.side, r).kids(),
+                    _ => decode(&*self.side, r).kids(),
                 };
                 let mut ready = true;
                 let mut ids = [0u32; 3];
                 for (&c, id) in kids[..k].iter().zip(&mut ids) {
-                    let (mut c, mut r) = (c, self.recs[c as usize]);
+                    let (mut c, mut r) = (c, self.recs.get(c as usize));
                     // (An alias is never marked done.)
                     if r >> TAG == T_ALIAS {
                         c = (r & ID_MASK) as u32;
-                        r = self.recs[c as usize];
+                        r = self.recs.get(c as usize);
                     }
                     if r & DONE != 0 {
                         *id = r as u32;
@@ -739,7 +936,7 @@ impl Builder {
                 let id = match t {
                     T_APP => add_node(env, append, ExprNode::App(e(0), e(1)))?,
                     T_LAM | T_PI => {
-                        let (bi, name) = (bits_bi(r >> 32), NameId(binder_side(&self.side, r)[0]));
+                        let (bi, name) = (bits_bi(r >> 32), NameId(binder_side(&*self.side, r)[0]));
                         add_node(
                             env,
                             append,
@@ -750,9 +947,9 @@ impl Builder {
                             },
                         )?
                     }
-                    _ => add(env, append, decode(&self.side, r), ids)?,
+                    _ => add(env, append, decode(&*self.side, r), ids)?,
                 };
-                self.recs[top as usize] = DONE | id as u64;
+                self.recs.set(top as usize, DONE | id as u64);
                 self.mark(top as usize);
                 stack.pop();
             }
@@ -760,7 +957,37 @@ impl Builder {
         })();
         self.stack = stack;
         res?;
-        Ok(ExprId(self.recs[i as usize] as u32))
+        Ok(ExprId(self.recs.get(i as usize) as u32))
+    }
+
+    /// Intern the leaf of record `r` (see [`Pend`]): its arena id.
+    #[inline(always)]
+    fn intern_leaf(&self, env: &mut Env, r: u64) -> R<u32> {
+        let o = r as u32 as usize;
+        let flags = r >> 32 & LEAF_FLAGS;
+        let (w0, w1) = (self.side.get(o), self.side.get(o + 1));
+        let node = match flags & 7 {
+            K_BVAR => ExprNode::BVar(w0),
+            K_SORT => ExprNode::Sort(LevelId(w0)),
+            K_CONST => ExprNode::Const(NameId(w0), LevelList(w1)),
+            K_NAT => ExprNode::NatSmall(w0, w1),
+            _ => ExprNode::Str(StrId(w0)),
+        };
+        Ok(env.exprs.append_leaf(node, flags >> 3 & 1 != 0)?.0)
+    }
+
+    /// Intern the leaves among records `rolled..upto` (the reader leaves
+    /// them for the stage that adds to the arena), in order.
+    pub(super) fn roll(&mut self, env: &mut Env, upto: usize) -> R<()> {
+        for x in self.rolled..upto {
+            let r = self.recs.get(x);
+            if r >> TAG == T_LEAF {
+                let id = self.intern_leaf(env, r)?;
+                self.recs.set(x, DONE | id as u64);
+            }
+        }
+        self.rolled = self.rolled.max(upto);
+        Ok(())
     }
 
     /// A theorem's value: its arena id if it is interned, else a lazy
@@ -785,31 +1012,36 @@ impl Builder {
     /// At the end of a declaration.
     #[inline(always)]
     pub(super) fn decl_done(&mut self) {
-        self.from = self.recs.len();
+        self.from = self.n;
     }
 
     /// Intern every record, and give each expression id's arena id (in
     /// order) and each lazy value's.
-    pub(super) fn into_eager(mut self, env: &mut Env, append: bool) -> R<(Vec<u32>, Vec<u32>)> {
+    pub(super) fn into_eager(self, env: &mut Env, append: bool) -> R<(Vec<u32>, Vec<u32>)> {
         // Children come first, so one pass in order does.
-        for x in 0..self.recs.len() {
-            let r = self.recs[x];
+        for x in 0..self.n {
+            let r = self.recs.get(x);
             if r & DONE != 0 {
                 continue;
             }
             if tag(r) == T_ALIAS {
-                self.recs[x] = self.recs[(r & ID_MASK) as usize];
+                self.recs.set(x, self.recs.get((r & ID_MASK) as usize));
                 continue;
             }
-            let n = decode(&self.side, r);
+            if tag(r) == T_LEAF {
+                let id = self.intern_leaf(env, r)?;
+                self.recs.set(x, DONE | id as u64);
+                continue;
+            }
+            let n = decode(&*self.side, r);
             let (kids, k) = n.kids();
             let mut ids = [0u32; 3];
             for (&c, id) in kids[..k].iter().zip(&mut ids) {
-                *id = self.recs[c as usize] as u32;
+                *id = self.recs.get(c as usize) as u32;
             }
-            self.recs[x] = DONE | add(env, append, n, ids)? as u64;
+            self.recs.set(x, DONE | add(env, append, n, ids)? as u64);
         }
-        let ids: Vec<u32> = self.recs.iter().map(|&r| r as u32).collect();
+        let ids: Vec<u32> = (0..self.n).map(|x| self.recs.get(x) as u32).collect();
         let roots = self.roots.iter().map(|&i| ids[i as usize]).collect();
         Ok((ids, roots))
     }
@@ -822,7 +1054,7 @@ impl Builder {
         // Noted as the records were added, in order.
         for c in std::mem::take(&mut self.cands) {
             let c = self.real(c);
-            if self.recs[c as usize] & DONE == 0 {
+            if self.recs.get(c as usize) & DONE == 0 {
                 self.promote_old(env, append, c)?;
             }
         }
@@ -831,7 +1063,7 @@ impl Builder {
 
     fn promote_old_roots(&mut self, env: &mut Env, append: bool) -> R<()> {
         for i in std::mem::take(&mut self.old_roots) {
-            if self.recs[i as usize] & DONE == 0 {
+            if self.recs.get(i as usize) & DONE == 0 {
                 self.promote_old(env, append, i)?;
             }
         }
@@ -870,10 +1102,17 @@ impl Builder {
         let Builder {
             mut recs,
             mut side,
+            n,
+            sn,
             mut roots,
             mut starts,
             ..
         } = self;
+        // (The other stage, if any, is done with them.)
+        let (Some(recs), Some(side)) = (Arc::get_mut(&mut recs), Arc::get_mut(&mut side)) else {
+            panic!("the lazy tables are still shared");
+        };
+        let (recs, side) = (recs.slice_mut(n), side.slice_mut(sn));
         // Each start, for now: the first record kept from it on (its
         // value's root, at the latest).
         for (s, &r) in starts.iter_mut().zip(&roots) {
@@ -882,11 +1121,10 @@ impl Builder {
             }
         }
         let (out, out_side, fwd) = if wide {
-            into_stored_here::<true>(&mut recs, &mut side)
+            into_stored_here::<true>(recs, side)
         } else {
-            into_stored_here::<false>(&mut recs, &mut side)
+            into_stored_here::<false>(recs, side)
         };
-        drop((recs, side));
         for r in &mut roots {
             *r = fwd[*r as usize];
         }
@@ -1106,7 +1344,14 @@ fn make<S: TermSink + ?Sized>(
 
 /// What [`Builder::exprs`] hands a constant line to: given its expected
 /// id and the input from it, how many bytes it took and its arena id.
-pub(super) type LeafLine<'a> = dyn FnMut(u64, &[u8]) -> Option<(usize, u32)> + 'a;
+pub(super) type LeafLine<'a> = dyn FnMut(u64, &[u8]) -> Option<(usize, Leaf)> + 'a;
+
+/// A constant line's term: interned (its arena id), or left for the stage
+/// that adds to the arena.
+pub(super) enum Leaf {
+    Arena(u32),
+    Pend(Pend),
+}
 
 /// Lines in a batch of [`Builder::exprs`].
 const BATCH: usize = super::run::BATCH as usize;
@@ -1126,9 +1371,10 @@ struct Out<'a, const AHEAD: bool> {
     /// The names that map to themselves; binders with other names (in an
     /// export whose names are not so) take the slow way.
     names: u64,
-    /// The records of earlier declarations, for [`note_old`] (not in
-    /// `recs`, so that the compiler knows that they stay put).
-    old: &'a [u64],
+    /// The records of earlier declarations (those below `old_from`), for
+    /// [`note_old`].
+    old: Option<&'a Words64>,
+    old_from: usize,
     /// With `AHEAD` (a run read ahead, see [`Runs::take`]): every child
     /// below `first`, for [`Builder::append_run`] to note as [`note_old`]
     /// would have.
@@ -1151,7 +1397,9 @@ impl<const AHEAD: bool> Out<'_, AHEAD> {
                 self.cands.push(c as u32);
             }
         } else {
-            note_old(self.old, self.old.len(), c, self.cands);
+            if let Some(old) = self.old {
+                note_old(old, self.old_from, c, self.cands);
+            }
         }
     }
 }
@@ -1187,8 +1435,20 @@ impl<const AHEAD: bool> super::run::Records for Out<'_, AHEAD> {
 
     #[inline(always)]
     fn leaf(&mut self, id: u64, s: &[u8]) -> Option<usize> {
+        if self.o > u32::MAX as usize - 4 {
+            return None;
+        }
         let (n, e) = self.leaf.as_mut()?(id, s)?;
-        self.batch[id as usize % BATCH] = DONE | e as u64;
+        match e {
+            Leaf::Arena(e) => self.batch[id as usize % BATCH] = DONE | e as u64,
+            Leaf::Pend(p) => {
+                let o = self.o;
+                self.side_batch.as_chunks_mut::<3>().0[self.sn % BATCH] = p.w;
+                self.sn += 1;
+                self.o = o + 3;
+                self.batch[id as usize % BATCH] = T_LEAF << TAG | p.flags << 32 | o as u64;
+            }
+        }
         Some(n)
     }
 

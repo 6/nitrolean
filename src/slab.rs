@@ -652,6 +652,118 @@ impl<T: Plain> Drop for Zeroed<T> {
     }
 }
 
+impl<T: Plain> Zeroed<T> {
+    /// `len` zeros, or `None` if the system has no room for them.
+    pub fn try_new(len: usize) -> Option<Self> {
+        let bytes = len.checked_mul(size_of::<T>())?;
+        if bytes == 0 {
+            return Some(Zeroed {
+                ptr: NonNull::dangling(),
+                len,
+                bytes: 0,
+            });
+        }
+        let p = map(bytes)?;
+        Some(Zeroed {
+            ptr: p.cast(),
+            len,
+            bytes,
+        })
+    }
+}
+
+macro_rules! shared_words {
+    ($(#[$doc:meta])* $name:ident, $int:ty, $atomic:ty) => {
+        $(#[$doc])*
+        pub struct $name(Zeroed<$int>);
+
+        impl $name {
+            /// Room for `cap` words (all zero), or for the most of
+            /// `cap`, `cap / 2`, ... (down to `min`) that the system
+            /// has room for.
+            pub fn new(cap: usize, min: usize) -> Self {
+                let mut c = cap.max(min);
+                loop {
+                    if let Some(z) = Zeroed::try_new(c) {
+                        return $name(z);
+                    }
+                    if c <= min.max(1) {
+                        panic!(
+                            "nitrolean: resource limit: out of memory for {} MiB",
+                            (c * size_of::<$int>()) >> 20
+                        );
+                    }
+                    c = (c / 2).max(min);
+                }
+            }
+
+            fn words(&self) -> &[$atomic] {
+                const {
+                    assert!(
+                        size_of::<$atomic>() == size_of::<$int>()
+                            && align_of::<$atomic>() == align_of::<$int>()
+                    )
+                };
+                // SAFETY: the words of the mapping, owned by `self`, as
+                // atomics of the same size and alignment; no plain
+                // reference to them is handed out while `self` is shared
+                // (`self.0` is private; plain access takes `&mut self`).
+                unsafe {
+                    std::slice::from_raw_parts(self.0.ptr.as_ptr().cast::<$atomic>(), self.0.len)
+                }
+            }
+
+            /// How many words it holds.
+            #[inline(always)]
+            pub fn cap(&self) -> usize {
+                self.0.len
+            }
+
+            /// Word `i`.
+            #[inline(always)]
+            pub fn get(&self, i: usize) -> $int {
+                self.words()[i].load(Ordering::Relaxed)
+            }
+
+            /// Set word `i`. Threads that share the array must not
+            /// write the same word at once, and must hand over what
+            /// they wrote by other synchronization (a channel).
+            #[inline(always)]
+            #[allow(dead_code)]
+            pub fn set(&self, i: usize, v: $int) {
+                self.words()[i].store(v, Ordering::Relaxed)
+            }
+
+            /// Set the words from `at` on to `vs`.
+            #[inline]
+            pub fn write(&self, at: usize, vs: &[$int]) {
+                for (w, &v) in self.words()[at..at + vs.len()].iter().zip(vs) {
+                    w.store(v, Ordering::Relaxed);
+                }
+            }
+
+            /// The first `n` words, for one thread that holds it alone.
+            pub fn slice_mut(&mut self, n: usize) -> &mut [$int] {
+                &mut self.0[..n]
+            }
+        }
+    };
+}
+
+shared_words!(
+    /// An array of `u64` that one thread appends to while another reads
+    /// and updates what the first has handed over (see [`Words32`]).
+    Words64,
+    u64,
+    AtomicU64
+);
+shared_words!(
+    /// An array of `u32`, as [`Words64`].
+    Words32,
+    u32,
+    AtomicU32
+);
+
 /// A fixed set of bits in memory of its own (as [`Zeroed`], so that its
 /// pages cost nothing until a bit in them is set), which one thread sets
 /// while others read it.
@@ -680,6 +792,15 @@ impl Bits {
         self.words()
             .get(i / 64)
             .is_some_and(|w| w.load(Ordering::Relaxed) >> (i % 64) & 1 != 0)
+    }
+
+    /// Set bit `i` (nothing past the end), safe for several threads to
+    /// set bits of the same word at once.
+    #[inline(always)]
+    pub fn set_shared(&self, i: usize) {
+        if let Some(w) = self.words().get(i / 64) {
+            w.fetch_or(1 << (i % 64), Ordering::Relaxed);
+        }
     }
 
     /// Set bit `i` (nothing past the end). Meant for one thread: another

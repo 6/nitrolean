@@ -900,6 +900,35 @@ impl Exprs {
         Ok((ExprId(id), fresh))
     }
 
+    /// Append a leaf (a bound variable, sort, constant, small literal or
+    /// string) without hash-consing it, as [`Exprs::append`] does, its
+    /// levels having parameters or not (which the caller looked up).
+    pub(crate) fn append_leaf(
+        &mut self,
+        node: ExprNode,
+        has_level_param: bool,
+    ) -> Result<ExprId, ExprError> {
+        let d = match node {
+            ExprNode::BVar(i) => {
+                if i >= ExprData::MAX_RANGE {
+                    return Err(ExprError::BVarTooLarge(i as u64));
+                }
+                ExprData::new(i + 1, false)
+            }
+            ExprNode::Sort(_) | ExprNode::Const(..) => ExprData::new(0, has_level_param),
+            ExprNode::NatSmall(..) | ExprNode::Str(_) => ExprData::new(0, false),
+            _ => unreachable!("not a leaf"),
+        };
+        let id = self.arena.push_unindexed(node)?;
+        // Placeholders for the compound nodes before it.
+        if self.data.len() < id as usize {
+            self.data_from = self.data_from.min(self.data.len() as u32);
+        }
+        self.data.fill_to(id as usize, ExprData(0));
+        self.data.push(d);
+        Ok(ExprId(id))
+    }
+
     /// The id of `node`, if it is interned here.
     #[inline]
     pub(crate) fn find(&self, node: &ExprNode) -> Option<ExprId> {
