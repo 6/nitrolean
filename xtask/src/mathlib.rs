@@ -33,15 +33,26 @@ pub enum Cmd {
     Fetch(FetchArgs),
     /// Time a checker on an export at several thread counts.
     Run(RunArgs),
+    /// Build rep25s, a dependency-closed slice of Mathlib v4.36.0
+    /// (bench/mathlib/rep25s), and check its line count, size and SHA-256.
+    Rep25sBuild(Rep25sArgs),
+}
+
+#[derive(Args)]
+pub struct Rep25sArgs {
+    /// Mathlib's checkout (cloned at v4.36.0 unless it is there).
+    pub checkout: PathBuf,
+    /// Where the slice goes.
+    pub out: PathBuf,
 }
 
 #[derive(Args)]
 pub struct FetchArgs {
     /// Where the export goes.
-    out: PathBuf,
+    pub out: PathBuf,
     /// Mathlib's checkout (default: a mathlib4 directory next to OUT).
     #[arg(long)]
-    work: Option<PathBuf>,
+    pub work: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -70,10 +81,11 @@ pub fn main(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Fetch(a) => fetch(a),
         Cmd::Run(a) => run(a),
+        Cmd::Rep25sBuild(a) => rep25s_build(&a.checkout, &a.out),
     }
 }
 
-fn fetch(a: FetchArgs) -> Result<()> {
+pub fn fetch(a: FetchArgs) -> Result<()> {
     need(
         "mathlib",
         &["git", "elan"],
@@ -175,4 +187,126 @@ fn run(a: RunArgs) -> Result<()> {
     }
     let _ = fs::remove_file(&out_file);
     Ok(())
+}
+
+/// The rep25s slice (bench/mathlib/rep25s/README.md).
+const REP25S_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const REP25S_ROOTS_SHA256: &str =
+    "aa8beb3c2e868cdfcdf51f4f32c6e9d9536ebb3116fbe525ad9f4ff89022a606";
+const REP25S_LINES: u64 = 6881298;
+const REP25S_BYTES: u64 = 367621205;
+const REP25S_SHA256: &str = "e8aff3c872ae2b052b49646047f1e6ce331f29e14c394eb4f845a3b01e47b768";
+
+/// Clones Mathlib at v4.36.0 into `checkout` unless it is there, fetches
+/// its prebuilt .olean files (`lake exe cache get`), exports the
+/// declarations listed in rep25s.roots.jsonl.zst with everything they
+/// depend on, and checks the result's line count, size and SHA-256 before
+/// moving it to `out`. Needs elan with the toolchain, git and zstd.
+pub fn rep25s_build(checkout: &Path, out: &Path) -> Result<()> {
+    let recipe = root().join("bench/mathlib/rep25s");
+    let checkout = absolute(checkout);
+    let dest = absolute(out);
+    let roots = recipe.join("rep25s.roots.jsonl.zst");
+    let sum = sha256_file(&roots)?;
+    if sum != REP25S_ROOTS_SHA256 {
+        bail!(
+            "{}: FAILED (SHA-256 {sum}, expected {REP25S_ROOTS_SHA256})",
+            roots.display()
+        );
+    }
+    if !checkout.exists() {
+        if let Some(p) = checkout.parent() {
+            fs::create_dir_all(p)?;
+        }
+        crate::util::run(
+            Command::new("git")
+                .args(["clone", "-q", "--depth", "1", "--branch", "v4.36.0"])
+                .arg(format!("{MATHLIB_URL}.git"))
+                .arg(&checkout),
+        )?;
+    }
+    let head = output(git(&checkout).args(["rev-parse", "HEAD"]))?;
+    if head.trim_end() != MATHLIB_REV {
+        bail!(
+            "{}: HEAD is {}, not {MATHLIB_REV}",
+            checkout.display(),
+            head.trim_end()
+        );
+    }
+    let tc =
+        fs::read_to_string(checkout.join("lean-toolchain")).context("Mathlib's lean-toolchain")?;
+    if tc.trim_end_matches('\n') != REP25S_TOOLCHAIN {
+        bail!(
+            "{}: lean-toolchain is {}, not {REP25S_TOOLCHAIN}",
+            checkout.display(),
+            tc.trim_end()
+        );
+    }
+
+    let dir = dest.parent().unwrap_or(Path::new("/")).to_path_buf();
+    fs::create_dir_all(&dir)?;
+    let tmp = crate::bench::TempDir::new_in(&dir, ".rep25s.")?;
+    let roots_jsonl = tmp.path("roots.jsonl");
+    crate::util::run(
+        Command::new("zstd")
+            .args(["-q", "-d", "-c"])
+            .arg(&roots)
+            .stdout(fs::File::create(&roots_jsonl)?),
+    )?;
+    let slice = tmp.path("rep25s.ndjson");
+    crate::util::run(
+        Command::new("lake")
+            .args(["exe", "cache", "get"])
+            .env("ELAN_TOOLCHAIN", REP25S_TOOLCHAIN)
+            .current_dir(&checkout),
+    )?;
+    crate::util::run(
+        Command::new("lake")
+            .args(["env", "lean", "--run"])
+            .arg(recipe.join("OrderedExport.lean"))
+            .arg(&roots_jsonl)
+            .env("ELAN_TOOLCHAIN", REP25S_TOOLCHAIN)
+            .current_dir(&checkout)
+            .stdout(fs::File::create(&slice)?),
+    )?;
+    let lines = count_lines(&slice)?;
+    if lines != REP25S_LINES {
+        bail!(
+            "{}: {lines} lines, expected {REP25S_LINES}",
+            slice.display()
+        );
+    }
+    let bytes = fs::metadata(&slice)?.len();
+    if bytes != REP25S_BYTES {
+        bail!(
+            "{}: {bytes} bytes, expected {REP25S_BYTES}",
+            slice.display()
+        );
+    }
+    let sum = sha256_file(&slice)?;
+    if sum != REP25S_SHA256 {
+        bail!(
+            "{}: FAILED (SHA-256 {sum}, expected {REP25S_SHA256})",
+            slice.display()
+        );
+    }
+    println!("{}: OK", slice.display());
+    fs::rename(&slice, &dest)
+        .with_context(|| format!("{}: cannot move into place", dest.display()))?;
+    Ok(())
+}
+
+/// The number of newlines in a file, as `wc -l`.
+pub fn count_lines(path: &Path) -> Result<u64> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).with_context(|| format!("{}: cannot open", path.display()))?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut n = 0u64;
+    loop {
+        let k = f.read(&mut buf)?;
+        if k == 0 {
+            return Ok(n);
+        }
+        n += buf[..k].iter().filter(|&&b| b == b'\n').count() as u64;
+    }
 }

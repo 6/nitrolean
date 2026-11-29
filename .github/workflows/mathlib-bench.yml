@@ -1,7 +1,7 @@
 name: Mathlib benchmark
 
 # Checks the NDJSON export of Mathlib v4.36.0 (`cargo xtask mathlib fetch`),
-# or its rep25s slice (bench/mathlib/rep25s/), with nitrolean, with
+# or its rep25s slice (`cargo xtask mathlib rep25s-build`), with nitrolean, with
 # nano-lean and with gruszka, the last two built at the commits the Lean
 # Kernel Arena pins and run as the arena runs them (nano-lean's `nl-fast -q
 # -j N`; gruszka's `susz pack --no-index`, then its workers), on GitHub's
@@ -10,10 +10,10 @@ name: Mathlib benchmark
 # and -j4, gruszka with 1 and 4 workers, and gruszka alone (4 workers) on
 # the packed file, in rounds: within a round the checkers alternate, so
 # that the runner's noise falls on all alike. Each run is measured as the arena measures it
-# (bench/mathlib-ci/measure.sh): instructions, wall time, user and system
+# (`cargo xtask bench measure`): instructions, wall time, user and system
 # CPU time, peak RSS. Every run must accept. The job summary gives the
 # medians over the rounds and the ratios nitrolean / nano-lean and
-# nitrolean / gruszka (bench/mathlib-ci/report.sh); the artifact holds every row.
+# nitrolean / gruszka (`cargo xtask bench report`); the artifact holds every row.
 #
 # hyperfine then times the same commands once more, timing only: one
 # warm-up and `hyperfine_runs` runs of each, in two groups (one thread or
@@ -23,7 +23,7 @@ name: Mathlib benchmark
 # With `profile` true, extra untimed runs of nitrolean and gruszka go under
 # `perf stat` (cycles, instructions, cache, branch and TLB misses, and the
 # CPU's own stall events where perf knows them) and `perf record` on cycles
-# and instructions (bench/mathlib-ci/profile.sh): the counters and the 60
+# and instructions (`cargo xtask bench profile`): the counters and the 60
 # symbols with the most user-space cycles, with their IPC, go into the
 # summary and the artifact (profile.txt, profile/). It needs hardware
 # counters; without them the step says so and passes.
@@ -81,7 +81,9 @@ on:
     paths:
       - .github/workflows/mathlib-bench.yml
       - .github/actions/mathlib-bench/**
-      - bench/mathlib-ci/**
+      - xtask/src/bench.rs
+      - xtask/src/bench_profile.rs
+      - xtask/src/mathlib_ci.rs
       - bench/mathlib/rep25s/**
 
 concurrency:

@@ -1,6 +1,6 @@
 //! `cargo xtask perf-lines`: where a command's loads that missed L2 and its
 //! mispredicted branches fall, by source line (the Mathlib benchmark's
-//! profile step, bench/mathlib-ci/profile.sh), and `cargo xtask
+//! profile step, `cargo xtask bench profile`), and `cargo xtask
 //! perf-lines-test`: the same on a fake `perf`.
 //!
 //! Each event is first tried on its own, on a small command, at the most
@@ -129,8 +129,29 @@ pub fn main(a: Args) -> Result<()> {
     Ok(())
 }
 
+/// `perf-lines --raw RAW --name NAME --period PERIOD --bin BIN --dir DIR --
+/// CMD...`, in this process.
+pub fn lines(
+    raw: &Path,
+    name: &str,
+    period: u64,
+    bin: &Path,
+    dir: &Path,
+    cmd: &[String],
+) -> Result<()> {
+    main(Args {
+        raw: raw.to_path_buf(),
+        name: name.to_string(),
+        bin: Some(bin.to_path_buf()),
+        period,
+        perf: PathBuf::from("perf"),
+        dir: Some(dir.to_path_buf()),
+        cmd: cmd.to_vec(),
+    })
+}
+
 /// A name as a file name part: lower case letters and digits, the rest `-`.
-fn tag(name: &str) -> String {
+pub fn tag(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_lowercase() || c.is_ascii_digit() {

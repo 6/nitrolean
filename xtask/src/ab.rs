@@ -1,7 +1,7 @@
 //! `cargo xtask ab-summary BUILD.json OUT.md OUT.json ROWS.tsv...`: the
 //! summary of an A/B benchmark (.github/workflows/ab-bench.yml).
 //!
-//! The rows come from bench/ab/run.sh on many machines; BUILD.json
+//! The rows come from `cargo xtask bench ab-run` on many machines; BUILD.json
 //! describes the two builds (refs, commits, flags, binaries). For every
 //! slice, architecture and thread count, each machine (job) gives one paired
 //! ratio per metric: B over A, where A and B are the sums of the two A runs
@@ -48,7 +48,7 @@ pub struct Args {
     out_md: PathBuf,
     /// The results (JSON) go here.
     out_json: PathBuf,
-    /// Rows of bench/ab/run.sh.
+    /// Rows of `cargo xtask bench ab-run`.
     #[arg(required = true)]
     rows: Vec<PathBuf>,
 }
