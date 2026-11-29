@@ -1179,7 +1179,7 @@ const ARGS_PROBE: u64 = 1024;
 const SHAPE_ELIM: u8 = 4;
 
 /// Bound on the nodes one structural comparison may visit.
-const SYN_BUDGET: u32 = 1 << 10;
+const SYN_BUDGET: u32 = 1 << 12;
 
 /// Common binders and the extra binders on either side of a term comparison.
 /// Every extra binder was entered by a mixed comparison within SYN_BUDGET.
