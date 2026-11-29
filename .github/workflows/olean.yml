@@ -55,19 +55,10 @@ jobs:
         run: test -x /usr/bin/time || { sudo apt-get update -q && sudo apt-get install -yq time; }
 
       - name: Reader tests on the toolchain's files
-        run: |
-          prefix=$(elan run "$LEAN_TOOLCHAIN" lean --print-prefix)
-          NITROLEAN_LEAN_LIB="$prefix/lib/lean" cargo test --release --locked olean
+        run: cargo xtask ci olean-reader-tests
 
       - name: Init and Std check from their .olean files
-        run: |
-          lib="$(elan run "$LEAN_TOOLCHAIN" lean --print-prefix)/lib/lean"
-          cargo build --release --locked
-          for lazy in 1 0; do
-            for m in Init Std; do
-              echo "$m, NITROLEAN_LAZY_PROOFS=$lazy"
-              NITROLEAN_LAZY_PROOFS=$lazy target/release/nitrolean check --olean "$m" --search-path "$lib"
-            done
+        run: cargo xtask ci olean-check
           done
 
       - name: Init matches the export

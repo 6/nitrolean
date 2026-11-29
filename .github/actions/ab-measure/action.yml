@@ -1,8 +1,8 @@
 name: A/B benchmark measure
 description: >-
   On one machine: restores the Mathlib export from the cache, takes the
-  slices, downloads both builds and runs bench/ab/run.sh; see
-  .github/workflows/ab-bench.yml.
+  slices, downloads both builds and runs the quadruples (cargo xtask bench
+  ab-run); see .github/workflows/ab-bench.yml.
 
 inputs:
   job:
@@ -30,12 +30,14 @@ inputs:
 runs:
   using: composite
   steps:
+    # The Rust toolchain of mise.toml, for cargo xtask.
+    - uses: jdx/mise-action@v5
+
+    # Installs perf and GNU time, finds the events perf counts here, and
+    # writes the machine's description ($META, machine.txt).
     - name: Probe the machine
       shell: bash
-      run: |
-        echo "META=$RUNNER_TEMP/meta.sh" >> "$GITHUB_ENV"
-        bench/ab/probe.sh "$RUNNER_TEMP/meta.sh" | tee "$RUNNER_TEMP/machine.txt"
-        df -h / /mnt 2>/dev/null | tail -n +2
+      run: cargo xtask ab-ci probe
 
     - name: Restore the full export
       if: ${{ inputs.full_key != '' }}
@@ -54,29 +56,12 @@ runs:
         fail-on-cache-miss: true
 
     # headNN: the first NN% of the full export's lines (a prefix of an
-    # export is a valid export).
+    # export is a valid export). The full export is only kept if measured.
     - name: Take the slices
       shell: bash
       env:
         SLICES: ${{ inputs.slices }}
-      run: |
-        E=$HOME/ab-slices
-        mkdir -p "$E"
-        echo "EXPORTS=$E" >> "$GITHUB_ENV"
-        for s in $SLICES; do
-          case $s in
-            full) ln -sf "$HOME/ab-export/full.ndjson" "$E/full.ndjson" ;;
-            rep25s) ln -sf "$HOME/ab-export-rep25s/rep25s.ndjson" "$E/rep25s.ndjson" ;;
-            head10) head -n 11208172 "$HOME/ab-export/full.ndjson" > "$E/head10.ndjson" ;;
-            head25) head -n 28020430 "$HOME/ab-export/full.ndjson" > "$E/head25.ndjson" ;;
-            head50) head -n 56040859 "$HOME/ab-export/full.ndjson" > "$E/head50.ndjson" ;;
-            *) echo "unknown slice $s"; exit 1 ;;
-          esac
-          echo "$s: $(stat -L -c %s "$E/$s.ndjson") bytes"
-        done
-        # The full export is only kept if measured.
-        case " $SLICES " in *" full "*) ;; *) rm -f "$HOME/ab-export/full.ndjson" ;; esac
-        df -h / | tail -1
+      run: cargo xtask ab-ci slices
 
     - uses: actions/download-artifact@v8
       with:
@@ -93,15 +78,7 @@ runs:
         THREADS: ${{ inputs.threads }}
         REPS: ${{ inputs.reps }}
         B_FLAGS: ${{ inputs.candidate_flags }}
-      run: |
-        export A_BIN=$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-A/nitrolean
-        export B_BIN=$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-B/nitrolean
-        chmod +x "$A_BIN" "$B_BIN"
-        if [ $((JOB % 2)) = 1 ]; then export ORDER=ABBA; else export ORDER=BAAB; fi
-        echo "order: $ORDER"
-        sha256sum "$A_BIN" "$B_BIN"
-        bench/ab/run.sh "$RUNNER_TEMP/rows-$RUNNER_ARCH-$JOB.tsv"
-        { echo "### Job $JOB"; echo; cat "$RUNNER_TEMP/machine.txt"; } >> "$GITHUB_STEP_SUMMARY"
+      run: cargo xtask ab-ci quadruples
 
     - uses: actions/upload-artifact@v7
       if: always()

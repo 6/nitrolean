@@ -95,10 +95,11 @@ jobs:
 
       # The same with debug assertions on: the arenas' unchecked reads
       # check their bounds (see src/slab.rs).
+      - name: Build nitrolean with debug assertions
+        run: cargo build --profile release-da --locked
+
       - name: Run the corpus with debug assertions
-        run: |
-          cargo build --profile release-da --locked
-          cargo xtask corpus --nitrolean target/release-da/nitrolean -q --results corpus-results-da.tsv
+        run: cargo xtask corpus --nitrolean target/release-da/nitrolean -q --results corpus-results-da.tsv
 
       - name: Upload the results
         if: always()

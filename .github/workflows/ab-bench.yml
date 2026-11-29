@@ -7,7 +7,8 @@ name: A/B benchmark
 # - setup resolves both refs to commits and picks the cache keys.
 # - export makes sure the Mathlib v4.36.0 export (`cargo xtask mathlib
 #   fetch`, 6.3 GB) and, if asked for, the rep25s slice
-#   (bench/mathlib/rep25s/) are in the Actions cache. It builds one only on a
+#   (`cargo xtask mathlib rep25s-build`, bench/mathlib/rep25s/) are in the
+#   Actions cache. It builds one only on a
 #   cache miss (the first run on a branch whose caches cannot see main's);
 #   the measuring jobs only restore it.
 # - build-x86 and build-arm build each distinct commit once per architecture as the
@@ -31,7 +32,7 @@ name: A/B benchmark
 #   x86_64 about one machine in three is an AMD EPYC without instruction
 #   counters: it marks itself no-counters and still measures wall time, CPU
 #   time and peak RSS. For each slice and thread count it runs
-#   `reps` interleaved quadruples (bench/ab/run.sh): A/B/B/A on
+#   `reps` interleaved quadruples (`cargo xtask bench ab-run`): A/B/B/A on
 #   odd-numbered machines, B/A/A/B on even-numbered ones. Each run is
 #   under GNU time and, where it can, perf stat; B gets `candidate_flags`
 #   after `check -j N`. Every run's output (exit status, standard output
@@ -50,6 +51,10 @@ name: A/B benchmark
 #     peak RSS: not higher (likewise);
 #     output: identical in every run.
 #   The summary also gives the time from dispatch to result.
+#
+# Each step that does more than run one command is a `cargo xtask ab-ci`
+# command (xtask/src/ab_ci.rs), the measuring tools `cargo xtask bench`
+# (xtask/src/bench.rs).
 #
 # Slices. All of Mathlib (`full`) decides. The other slices are for
 # screening only: a quick look before the full run, never a decision.
@@ -156,6 +161,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - uses: jdx/mise-action@v5
       - id: s
         env:
           BASE: ${{ inputs.base }}
@@ -169,46 +175,7 @@ jobs:
           ARM_CPU: ${{ inputs.arm_cpu }}
           CAND_X86_CPU: ${{ inputs.candidate_x86_cpu }}
           CAND_ARM_CPU: ${{ inputs.candidate_arm_cpu }}
-        run: |
-          resolve() {
-            git rev-parse --verify -q "origin/$1^{commit}" || git rev-parse --verify -q "$1^{commit}" ||
-              { echo "::error::cannot resolve $1"; exit 1; }
-          }
-          base=$(resolve "$BASE") cand=$(resolve "$CANDIDATE")
-          [[ $JOBS =~ ^[0-9]+$ ]] && [ "$JOBS" -ge 1 ] && [ "$JOBS" -le 128 ] || { echo "::error::jobs must be 1 to 128"; exit 1; }
-          [[ $REPS =~ ^[0-9]+$ ]] && [ "$REPS" -ge 1 ] && [ "$REPS" -le 20 ] || { echo "::error::reps must be 1 to 20"; exit 1; }
-          threads=$(echo $THREADS)
-          [[ $threads =~ ^[0-9]+( [0-9]+)*$ ]] || { echo "::error::threads: numbers, space-separated"; exit 1; }
-          slices=$(echo $SLICES)
-          full_key= rep25s_key=
-          for s in $slices; do
-            case $s in
-              full|head10|head25|head50) full_key=$FULL_KEY ;;
-              rep25s) rep25s_key=$REP25S_KEY ;;
-              *) echo "::error::unknown slice $s"; exit 1 ;;
-            esac
-          done
-          [ -n "$slices" ] || { echo "::error::no slice"; exit 1; }
-          cx86=$(echo $CAND_X86_CPU) carm=$(echo $CAND_ARM_CPU)
-          cx86=${cx86:-$X86_CPU} carm=${carm:-$ARM_CPU}
-          for c in "$cx86" "$carm"; do
-            [[ $c =~ ^[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::bad target-cpu $c"; exit 1; }
-          done
-          same=false
-          [ "$base" = "$cand" ] && [ "$BOLT" != true ] && [ "$cx86" = "$X86_CPU" ] && [ "$carm" = "$ARM_CPU" ] && same=true
-          {
-            echo "same=$same"
-            echo "candidate_x86_cpu=$cx86"
-            echo "candidate_arm_cpu=$carm"
-            echo "base_sha=$base"
-            echo "candidate_sha=$cand"
-            echo "jobs=$(seq "$JOBS" | jq -cs .)"
-            echo "slices=$slices"
-            echo "threads=$threads"
-            echo "reps=$REPS"
-            echo "full_key=$full_key"
-            echo "rep25s_key=$rep25s_key"
-          } | tee -a "$GITHUB_OUTPUT"
+        run: cargo xtask ab-ci setup
 
   export:
     needs: setup
@@ -230,14 +197,9 @@ jobs:
           path: ~/ab-export-rep25s/rep25s.ndjson
           key: ${{ needs.setup.outputs.rep25s_key }}
           lookup-only: true
+      - uses: jdx/mise-action@v5
       - id: need
-        run: |
-          full=false rep25s=false
-          [ -n "$FULL" ] && [ "$FULL_HIT" != true ] && full=true
-          [ -n "$REP" ] && [ "$REP_HIT" != true ] && rep25s=true
-          echo "full=$full" >> "$GITHUB_OUTPUT"
-          echo "rep25s=$rep25s" >> "$GITHUB_OUTPUT"
-          echo "build the full export: $full; build rep25s: $rep25s"
+        run: cargo xtask ab-ci export-need
         env:
           FULL: ${{ needs.setup.outputs.full_key }}
           REP: ${{ needs.setup.outputs.rep25s_key }}
@@ -246,16 +208,7 @@ jobs:
       # Exporting all of Mathlib takes about 14 GB of memory.
       - name: Free disk space and add swap
         if: steps.need.outputs.full == 'true' || steps.need.outputs.rep25s == 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell
-          sudo swapoff -a || true
-          sudo rm -f /mnt/swapfile /swapfile
-          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile
-          sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile
-          df -h / | tail -1; free -g
-      - uses: jdx/mise-action@v5
-        if: steps.need.outputs.full == 'true' || steps.need.outputs.rep25s == 'true'
+        run: cargo xtask ci free-disk
       - name: Install elan and Lean
         if: steps.need.outputs.full == 'true' || steps.need.outputs.rep25s == 'true'
         run: cargo xtask install-elan --toolchain "$LEAN_TOOLCHAIN"
@@ -264,16 +217,7 @@ jobs:
         env:
           FULL: ${{ steps.need.outputs.full }}
           REP: ${{ steps.need.outputs.rep25s }}
-        run: |
-          if [ "$FULL" = true ]; then
-            mkdir -p ~/ab-export
-            time cargo xtask mathlib fetch ~/ab-export/full.ndjson --work ~/mathlib4
-          fi
-          if [ "$REP" = true ]; then
-            time bench/mathlib/rep25s/build.sh ~/mathlib4 ~/ab-export-rep25s/rep25s.ndjson
-          fi
-          rm -rf ~/mathlib4 ~/.cache/mathlib
-          df -h / | tail -1
+        run: cargo xtask ab-ci exports
       - if: steps.need.outputs.full == 'true'
         uses: actions/cache/save@v6
         with:
@@ -397,37 +341,7 @@ jobs:
           CAND_ARM_CPU: ${{ needs.setup.outputs.candidate_arm_cpu }}
           BOLT: ${{ inputs.candidate_bolt }}
           MEASURE: "x86: ${{ needs.measure-x86.result }}, arm: ${{ needs.measure-arm.result }}"
-        run: |
-          mkdir -p out
-          ls rows/*.tsv > /dev/null || { echo "::error::no rows"; exit 1; }
-          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
-          secs=$(( $(date +%s) - $(date -d "$created" +%s) ))
-          # How many measuring jobs ran at once, at most: +1 at each start,
-          # -1 at each end, in time order.
-          peak=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name | startswith("measure-x86 (") or startswith("measure-arm (")) |
-                  select(.started_at != null) |
-                  [.started_at, 1], [(.completed_at // "9999"), -1] | @tsv' |
-            sort | awk -F'\t' '{ n += $2; if (n > m) m = n } END { print m + 0 }')
-          bins=$(for f in bins/*/nitrolean; do
-            printf '{"key":"%s","value":"%s"}\n' "$(basename "$(dirname "$f")")" "$(sha256sum "$f" | cut -d' ' -f1)"
-          done | jq -s from_entries)
-          case $ARCH in x86) jr=$JOBS ;; arm) jr=$JOBS ;; *) jr="$JOBS per architecture" ;; esac
-          cpu() { [ "$1" = default ] && echo default || echo "target-cpu $1"; }
-          x86note="x86_64 $(cpu "$X86_CPU")" armnote="aarch64 $(cpu "$ARM_CPU")"
-          [ "$CAND_X86_CPU" != "$X86_CPU" ] && x86note="$x86note (B: $(cpu "$CAND_X86_CPU"))"
-          [ "$CAND_ARM_CPU" != "$ARM_CPU" ] && armnote="$armnote (B: $(cpu "$CAND_ARM_CPU"))"
-          jq -n --arg base_ref "$BASE" --arg candidate_ref "$CANDIDATE" \
-            --arg base_sha "$BASE_SHA" --arg candidate_sha "$CANDIDATE_SHA" \
-            --arg candidate_flags "$FLAGS" --arg slices "$SLICES" --arg threads "$THREADS" \
-            --arg reps "$REPS" --arg jobs_requested "$jr" \
-            --arg time_to_result "$((secs / 60)) min $((secs % 60)) s" \
-            --arg build_note "cargo xtask pgo --repo$([ "$BOLT" = true ] && echo ', candidate with --bolt'); $x86note, $armnote; measuring jobs: $MEASURE; at most $peak measuring jobs ran at once" \
-            --argjson binaries "$bins" '$ARGS.named' > out/build.json
-          cargo xtask ab-summary out/build.json out/summary.md out/results.json rows/*.tsv > /dev/null
-          awk 'FNR > 1 || NR == 1' rows/*.tsv > out/rows.tsv
-          cat out/summary.md >> "$GITHUB_STEP_SUMMARY"
-          grep -E '^\*\*(PASS|FAIL|Overall)' out/summary.md
+        run: cargo xtask ab-ci aggregate
       - uses: actions/upload-artifact@v7
         if: always()
         with:

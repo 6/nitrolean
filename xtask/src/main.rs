@@ -1,7 +1,10 @@
 //! The repository's tooling, run as `cargo xtask <command>` (see README.md).
 
 mod ab;
+mod ab_ci;
 mod arena;
+mod bench;
+mod bench_profile;
 mod ci;
 mod corpus;
 mod difffuzz;
@@ -11,6 +14,7 @@ mod kernel_cases;
 mod limited;
 mod matcert;
 mod mathlib;
+mod mathlib_ci;
 mod oracle;
 mod perf_lines;
 mod pgo;
@@ -78,6 +82,18 @@ enum Cmd {
     PerfLinesTest,
     /// Summarize the rows of an A/B benchmark (.github/workflows/ab-bench.yml).
     AbSummary(ab::Args),
+    /// The benchmarks' measuring tools: A/B quadruples, probes, measured runs, reports, profiles.
+    #[command(subcommand)]
+    Bench(bench::Cmd),
+    /// The steps of the A/B benchmark workflow (.github/workflows/ab-bench.yml).
+    #[command(subcommand)]
+    AbCi(ab_ci::Cmd),
+    /// The steps of the Mathlib benchmark workflow (.github/actions/mathlib-bench).
+    #[command(subcommand)]
+    MathlibCi(mathlib_ci::Cmd),
+    /// The steps of the other CI workflows that do more than run one command.
+    #[command(subcommand)]
+    Ci(ci::Cmd),
 }
 
 fn main() {
@@ -111,6 +127,10 @@ fn main() {
         Cmd::PerfLines(a) => perf_lines::main(a),
         Cmd::PerfLinesTest => perf_lines::self_test(),
         Cmd::AbSummary(a) => ab::summary(a),
+        Cmd::Bench(c) => bench::main(c),
+        Cmd::AbCi(c) => ab_ci::main(c),
+        Cmd::MathlibCi(c) => mathlib_ci::main(c),
+        Cmd::Ci(c) => ci::main(c),
     };
     if let Err(e) = r {
         match e.downcast_ref::<util::Exit>() {
