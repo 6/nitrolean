@@ -149,6 +149,9 @@ pub struct Nbe<'e> {
     fresh: bool,
     /// Structural comparisons of term pairs and value–term pairs.
     syn_t: Box<[[u32; 8]; SYN_T]>,
+    /// What `syn_eq_t` has left to do (`conv::SynK`), above where each
+    /// comparison found it.
+    syn_stack: Vec<conv::SynK>,
     /// Pairs of environment lookups that resolve to the same value.
     syn_bvars: Box<[u64; SYN_BVARS]>,
     level_eq: IdMap<(LevelId, LevelId), bool>,
@@ -326,6 +329,7 @@ impl<'e> Nbe<'e> {
             level_checked: Vec::new(),
             fresh: true,
             syn_t: val::table(val::NONE),
+            syn_stack: Vec::new(),
             syn_bvars: vec![0; SYN_BVARS].into_boxed_slice().try_into().unwrap(),
             level_eq: IdMap::default(),
             major_induct: IdMap::default(),
