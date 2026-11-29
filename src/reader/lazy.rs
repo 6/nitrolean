@@ -839,12 +839,7 @@ impl Builder {
     }
 
     /// The source of the lazy values, once the read is done.
-    pub(super) fn finish(
-        mut self,
-        env: &mut Env,
-        append: bool,
-        threads: usize,
-    ) -> R<Option<Box<dyn LazyValues>>> {
+    pub(super) fn finish(mut self, env: &mut Env, append: bool) -> R<Option<Box<dyn LazyValues>>> {
         if self.roots.is_empty() {
             return Ok(None);
         }
@@ -854,7 +849,7 @@ impl Builder {
         #[cfg(not(test))]
         let wide_test = false;
         let wide = env.exprs.len() >= 1 << ID_BITS || wide_test;
-        Ok(Some(Box::new(self.into_stored(threads, wide))))
+        Ok(Some(Box::new(self.into_stored(wide))))
     }
 
     /// The records that values still need, renumbered in order (see
@@ -867,11 +862,11 @@ impl Builder {
     /// its new index) is kept in a table of its own, so that the pages of
     /// the records already passed go back to the system as the pass goes
     /// (the old and new tables would otherwise be held at once, at the
-    /// peak of the read). On one thread, one pass in order does it
-    /// (children come first, so where they went is known); on several, a
-    /// range of records each, and the children are put right in a second
-    /// pass.
-    fn into_stored(self, threads: usize, wide: bool) -> Stored {
+    /// peak of the read). One pass in order does it (children come first,
+    /// so where they went is known), on this thread: a pass costs fewer
+    /// instructions than counting, copying and putting the children right
+    /// in ranges on several threads.
+    fn into_stored(self, wide: bool) -> Stored {
         let Builder {
             mut recs,
             mut side,
@@ -879,7 +874,6 @@ impl Builder {
             mut starts,
             ..
         } = self;
-        let n = recs.len();
         // Each start, for now: the first record kept from it on (its
         // value's root, at the latest).
         for (s, &r) in starts.iter_mut().zip(&roots) {
@@ -887,31 +881,17 @@ impl Builder {
                 *s += 1;
             }
         }
-        let threads = threads.clamp(1, n.div_ceil(MIN_RANGE).max(1));
-        let (out, out_side, fwd) = if threads == 1 {
-            if wide {
-                into_stored_here::<true>(&mut recs, &mut side)
-            } else {
-                into_stored_here::<false>(&mut recs, &mut side)
-            }
+        let (out, out_side, fwd) = if wide {
+            into_stored_here::<true>(&mut recs, &mut side)
         } else {
-            into_stored_par(&mut recs, &mut side, threads, wide)
+            into_stored_here::<false>(&mut recs, &mut side)
         };
         drop((recs, side));
-        // An alias's target (see `into_stored_par`; it is not an alias).
-        let at = |i: u32| {
-            let e = fwd[i as usize];
-            if e & ALIAS_REF != 0 && e & ARENA == 0 {
-                fwd[(e & !ALIAS_REF) as usize]
-            } else {
-                e
-            }
-        };
         for r in &mut roots {
-            *r = at(*r);
+            *r = fwd[*r as usize];
         }
         for s in &mut starts {
-            *s = at(*s) & !ARENA;
+            *s = fwd[*s as usize] & !ARENA;
         }
         drop(fwd);
         roots.shrink_to_fit();
@@ -925,7 +905,7 @@ impl Builder {
     }
 }
 
-/// [`Builder::into_stored`] on this thread (`WIDE` as there).
+/// [`Builder::into_stored`] (`WIDE` as there).
 fn into_stored_here<const WIDE: bool>(
     recs: &mut [u64],
     side: &mut [u32],
@@ -990,10 +970,6 @@ fn kept(r: u64) -> bool {
 const RELEASE: usize = 1 << 18;
 const RELEASE_MARGIN: usize = (64 << 10) / 8;
 
-/// While [`into_stored_par`] runs: an alias's reference is its target's
-/// record, with this bit (never set in a record's index).
-const ALIAS_REF: u32 = 1 << 30;
-
 /// Where [`stored`] puts side records: their offset in the whole table.
 trait SideOut {
     fn put(&mut self, words: &[u32]) -> u64;
@@ -1022,18 +998,6 @@ impl SideOut for SidePart<'_> {
         self.words[self.used..self.used + words.len()].copy_from_slice(words);
         self.used += words.len();
         o
-    }
-}
-
-/// The side words that record `r` (kept) takes when stored.
-#[inline(always)]
-fn stored_side_words(r: u64, wide: bool) -> usize {
-    match tag(r) {
-        T_APP if wide => 2,
-        T_APP => 0,
-        T_APPS => 2,
-        T_LET => 4,
-        _ => 3,
     }
 }
 
@@ -1089,166 +1053,6 @@ fn stored_app(f: u32, a: u32) -> u64 {
         | ((a & ARENA) as u64) << 31
         | ((f & !ARENA) as u64) << ID_BITS
         | (a & !ARENA) as u64
-}
-
-/// [`Builder::into_stored`] on `threads` threads, ranges of records each:
-/// a pass counts each range's kept records and side words; one copies
-/// them (children as export ids) into their place, notes where each
-/// record went, and gives the range's pages back; one puts the children
-/// right. An alias's reference is its target's record (with
-/// [`ALIAS_REF`]), put right at the end.
-fn into_stored_par(
-    recs: &mut [u64],
-    side: &mut [u32],
-    threads: usize,
-    wide: bool,
-) -> (Zeroed<u64>, Zeroed<u32>, Zeroed<u32>) {
-    let n = recs.len();
-    let per = n.div_ceil(threads * 4).max(1);
-    // Per range: records kept, their side words, the first one's offset.
-    let mut counts = vec![(0usize, 0usize, usize::MAX); n.div_ceil(per)];
-    par_each(
-        threads,
-        recs.chunks(per).zip(counts.iter_mut()),
-        |(rs, count)| {
-            for &r in rs {
-                if kept(r) {
-                    count.0 += 1;
-                    count.1 += stored_side_words(r, wide);
-                    if tag(r) != T_APP && count.2 == usize::MAX {
-                        count.2 = r as u32 as usize;
-                    }
-                }
-            }
-        },
-    );
-    // A range's side records start where its first one does (they come
-    // in the order of their records), or where the next range's do.
-    let mut next = side.len();
-    for c in counts.iter_mut().rev() {
-        if c.2 == usize::MAX {
-            c.2 = next;
-        }
-        next = c.2;
-    }
-    let mut out = Zeroed::new(counts.iter().map(|c| c.0).sum());
-    let mut out_side = Zeroed::new(counts.iter().map(|c| c.1).sum());
-    let mut fwd = Zeroed::new(n);
-    let mut ranges = Vec::with_capacity(counts.len());
-    {
-        let (mut o, mut os) = (&mut out[..], &mut out_side[..]);
-        let mut sd = &mut side[counts.first().map_or(0, |c| c.2)..];
-        let mut fw = &mut fwd[..];
-        let (mut at, mut side_at) = (0usize, 0usize);
-        for (c, rs) in recs.chunks_mut(per).enumerate() {
-            let (k, sw, first) = counts[c];
-            let (oh, ot) = std::mem::take(&mut o).split_at_mut(k);
-            let (sh, st) = std::mem::take(&mut os).split_at_mut(sw);
-            let (fh, ft) = std::mem::take(&mut fw).split_at_mut(rs.len());
-            let own = counts.get(c + 1).map_or(sd.len(), |c2| c2.2 - first);
-            let (dh, dt) = std::mem::take(&mut sd).split_at_mut(own);
-            ranges.push((rs, fh, dh, first, oh, sh, at, side_at));
-            (o, os, fw, sd) = (ot, st, ft, dt);
-            at += k;
-            side_at += sw;
-        }
-    }
-    par_each(
-        threads,
-        ranges.into_iter(),
-        |(rs, fw, sd, first, o, sh, at, side_at)| {
-            let mut part = SidePart {
-                words: sh,
-                used: 0,
-                base: side_at as u64,
-            };
-            let mut k = 0;
-            for (r, f) in rs.iter().zip(fw.iter_mut()) {
-                let r = *r;
-                *f = if r & DONE != 0 {
-                    ARENA | r as u32
-                } else if tag(r) == T_ALIAS {
-                    ALIAS_REF | (r & ID_MASK) as u32
-                } else {
-                    o[k] = stored(sd, first, r, wide, &mut part, |c| c);
-                    k += 1;
-                    (at + k - 1) as u32
-                };
-            }
-            crate::slab::release(rs);
-            crate::slab::release(sd);
-        },
-    );
-    let kid = |c: u32| {
-        let e = fwd[c as usize];
-        if e & ALIAS_REF != 0 && e & ARENA == 0 {
-            fwd[(e & !ALIAS_REF) as usize]
-        } else {
-            e
-        }
-    };
-    let mut seconds = Vec::with_capacity(counts.len());
-    {
-        let (mut o, mut os) = (&mut out[..], &mut out_side[..]);
-        for &(k, sw, _) in &counts {
-            let (oh, ot) = std::mem::take(&mut o).split_at_mut(k);
-            let (sh, st) = std::mem::take(&mut os).split_at_mut(sw);
-            seconds.push((oh, sh));
-            (o, os) = (ot, st);
-        }
-    }
-    par_each(threads, seconds.into_iter(), |(o, sh)| {
-        let mut q = 0;
-        for r in o.iter_mut() {
-            let fields: &[usize] = match tag(*r) {
-                T_APP => {
-                    *r = stored_app(
-                        kid((*r >> ID_BITS & ID_MASK) as u32),
-                        kid((*r & ID_MASK) as u32),
-                    );
-                    continue;
-                }
-                T_APPS => &[0, 1],
-                T_LET => &[1, 2, 3],
-                T_PROJ => &[2],
-                _ => &[1, 2],
-            };
-            for &f in fields {
-                sh[q + f] = kid(sh[q + f]);
-            }
-            q += stored_side_words(*r, true);
-        }
-    });
-    (out, out_side, fwd)
-}
-
-/// The fewest records per thread that [`Builder::into_stored`] uses
-/// (fewer in the tests, so that small exports take several ranges).
-#[cfg(not(test))]
-const MIN_RANGE: usize = 1 << 18;
-#[cfg(test)]
-const MIN_RANGE: usize = 1 << 10;
-
-/// `f` on each item of `items`, on `threads` threads (taking the next
-/// item as each is done).
-fn par_each<T: Send>(threads: usize, items: impl Iterator<Item = T> + Send, f: impl Fn(T) + Sync) {
-    if threads <= 1 {
-        items.for_each(f);
-        return;
-    }
-    let items = std::sync::Mutex::new(items);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let Some(x) = items.lock().expect("items").next() else {
-                        return;
-                    };
-                    f(x);
-                }
-            });
-        }
-    });
 }
 
 /// Node `n` in `sink`, its children being `ids` (in [`Node::kids`]'s

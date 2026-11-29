@@ -662,13 +662,11 @@ fn finish(
     }
     let mut stats = res?;
     if let Some(b) = st.lazy.take() {
-        st.env.lazy = b
-            .finish(&mut st.env, st.append, st.index_threads.unwrap_or(1))
-            .map_err(|e| ReadError {
-                line: 0,
-                class: e.class,
-                msg: e.msg,
-            })?;
+        st.env.lazy = b.finish(&mut st.env, st.append).map_err(|e| ReadError {
+            line: 0,
+            class: e.class,
+            msg: e.msg,
+        })?;
     }
     stats.shared_exprs = st.shared_exprs;
     stats.id_map_bytes = id_map_bytes;
