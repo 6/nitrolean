@@ -5,6 +5,14 @@
 //! The folded 64x64->128 multiply is the mixing step used by foldhash and
 //! wyhash.
 
+/// hashbrown's default hasher (foldhash) with a fixed seed instead of a
+/// random one: a map probes the same way on every run, so neither the time
+/// of a run nor the profile it records for PGO depends on the seed.
+pub type FixedFold = foldhash::fast::FixedState;
+
+/// std's default hasher (SipHash-1-3) with fixed keys, for the same reason.
+pub type FixedSip = std::hash::BuildHasherDefault<std::hash::DefaultHasher>;
+
 const K0: u64 = 0x243f_6a88_85a3_08d3;
 const K2: u64 = 0xa409_3822_299f_31d0;
 

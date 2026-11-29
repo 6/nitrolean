@@ -28,7 +28,8 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use hashbrown::HashMap;
+// hashbrown's maps with its default hash, seeded the same on every run.
+type HashMap<K, V> = hashbrown::HashMap<K, V, crate::hash::FixedFold>;
 use num_bigint::BigUint;
 
 use crate::env::{
@@ -1718,7 +1719,7 @@ impl State {
             name_ids: IdMap::new(1),
             level_ids: IdMap::new(1),
             expr_ids: IdMap::new(0),
-            mdata: HashMap::new(),
+            mdata: HashMap::default(),
             shared_exprs: 0,
             levels_buf: Vec::new(),
             names_buf: Vec::new(),

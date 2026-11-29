@@ -58,7 +58,7 @@ enum Node {
 
 #[derive(Default)]
 pub(super) struct Queries {
-    intern: hashbrown::HashMap<Node, u32>,
+    intern: hashbrown::HashMap<Node, u32, crate::hash::FixedFold>,
     nodes: Vec<Node>,
     // These maps hold arena ids and are cleared when the arena is cleared.
     keys: Vec<u32>,

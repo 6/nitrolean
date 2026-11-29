@@ -170,7 +170,7 @@ pub const PARAM_CLASSES: bool = true;
 #[derive(Default)]
 pub struct ParamClasses {
     by_list: IdMap<u64, NameList>,
-    by_names: std::collections::HashMap<Vec<NameId>, NameList>,
+    by_names: std::collections::HashMap<Vec<NameId>, NameList, crate::hash::FixedSip>,
 }
 
 impl ParamClasses {
