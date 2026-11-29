@@ -1178,6 +1178,36 @@ const ARGS_PROBE: u64 = 1024;
 /// `abbrev_shape` of an eliminator in disguise.
 const SHAPE_ELIM: u8 = 4;
 
+/// The environment and universe substitution of the term in a value–term
+/// comparison, in one word. With the binder count and the flip bit in
+/// another (`kf`), and the term's node loaded again from its ID, the
+/// comparison's calls take five arguments, all in registers.
+#[derive(Clone, Copy)]
+struct VtCx(u64);
+
+impl VtCx {
+    /// In `kf`, the bit for a comparison with the sides flipped (beside the
+    /// binder count, at most SYN_BUDGET).
+    const FLIP: u32 = 1 << 31;
+
+    fn new(e: super::val::Env, l: super::val::Ls) -> Self {
+        Self(u64::from(e.0) | u64::from(l.0) << 32)
+    }
+
+    fn kf(k: u32, flip: bool) -> u32 {
+        debug_assert!(k <= SYN_BUDGET);
+        k | if flip { Self::FLIP } else { 0 }
+    }
+
+    fn env(self) -> super::val::Env {
+        super::val::Env(self.0 as u32)
+    }
+
+    fn ls(self) -> super::val::Ls {
+        super::val::Ls((self.0 >> 32) as u32)
+    }
+}
+
 /// Bound on the nodes one structural comparison may visit.
 const SYN_BUDGET: u32 = 1 << 10;
 
@@ -1706,23 +1736,20 @@ impl Nbe<'_> {
                 | ExprNode::Pi(..)
                 | ExprNode::Let(..)
         ) {
-            return self.syn_eq_vt_node(x, t, node, e, l, k, budget, flip);
+            return self.syn_eq_vt_node(x, t, VtCx::new(e, l), VtCx::kf(k, flip), budget);
         }
-        self.syn_eq_vt_memo(x, t, node, e, l, k, budget, flip)
+        self.syn_eq_vt_memo(x, t, VtCx::new(e, l), VtCx::kf(k, flip), budget)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn syn_eq_vt_memo(
         &mut self,
         x: V,
         t: crate::expr::ExprId,
-        node: ExprNode,
-        e: super::val::Env,
-        l: super::val::Ls,
-        k: u32,
+        cx: VtCx,
+        kf: u32,
         budget: &mut u32,
-        flip: bool,
     ) -> bool {
+        let (e, l, k, flip) = (cx.env(), cx.ls(), kf & !VtCx::FLIP, kf & VtCx::FLIP != 0);
         // Term pairs have a binder depth bounded by SYN_BUDGET in word 6.
         // Reserve u32::MAX there for value–term pairs.
         let key = [x.0, t.0, e.0, l.0, k, u32::from(flip), u32::MAX];
@@ -1736,7 +1763,7 @@ impl Nbe<'_> {
             return entry[7] != 0;
         }
         let before = *budget;
-        let equal = self.syn_eq_vt_node(x, t, node, e, l, k, budget, flip);
+        let equal = self.syn_eq_vt_node(x, t, cx, kf, budget);
         // An exhausted budget can make a negative result inconclusive.
         if equal || (before - *budget >= 2 && *budget > 0) {
             let mut entry = [0; 8];
@@ -1747,18 +1774,16 @@ impl Nbe<'_> {
         equal
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn syn_eq_vt_node(
         &mut self,
         x: V,
         t: crate::expr::ExprId,
-        node: ExprNode,
-        e: super::val::Env,
-        l: super::val::Ls,
-        k: u32,
+        cx: VtCx,
+        kf: u32,
         budget: &mut u32,
-        flip: bool,
     ) -> bool {
+        let (e, l, k, flip) = (cx.env(), cx.ls(), kf & !VtCx::FLIP, kf & VtCx::FLIP != 0);
+        let node = self.st.node(t);
         let head = self.a.get(x);
         let head = if matches!(head, Val::Thunk(..)) {
             let forced = self.forced_or(x);
