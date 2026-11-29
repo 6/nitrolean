@@ -974,16 +974,16 @@ fn read_ahead(b: &[u8], lo: usize, hi: usize, done: Option<&Bits>, mut a: Ahead)
 /// Whether the line at the start of `s` is a declaration record (each of
 /// which ends a declaration's lines: see `State::decl_record`).
 fn is_decl(s: &[u8]) -> bool {
-    [
-        &b"{\"thm\":"[..],
-        b"{\"def\":",
-        b"{\"axiom\":",
-        b"{\"opaque\":",
-        b"{\"quot\":",
-        b"{\"inductive\":",
-    ]
-    .iter()
-    .any(|k| s.starts_with(k))
+    // By the letter after `{"` first: most lines are none of these.
+    match s.get(2) {
+        Some(b't') => s.starts_with(b"{\"thm\":"),
+        Some(b'd') => s.starts_with(b"{\"def\":"),
+        Some(b'a') => s.starts_with(b"{\"axiom\":"),
+        Some(b'o') => s.starts_with(b"{\"opaque\":"),
+        Some(b'q') => s.starts_with(b"{\"quot\":"),
+        Some(b'i') => s.starts_with(b"{\"inductive\":"),
+        _ => false,
+    }
 }
 
 /// The `ie` of an application or binder line, guessed: after `{"ie":` at
@@ -1024,17 +1024,38 @@ fn newline(s: &[u8]) -> Option<usize> {
     const ONES: u64 = u64::from_le_bytes([1; 8]);
     const HIGH: u64 = ONES << 7;
     const NL: u64 = ONES * b'\n' as u64;
-    let (words, rest) = s.as_chunks::<8>();
-    for (i, w) in words.iter().enumerate() {
+    // The lowest byte set in `zero(w)` is the first zero byte of `w ^ NL`
+    // (a byte above it may be set too, by the borrow).
+    let zero = |w: &[u8; 8]| {
         let x = u64::from_le_bytes(*w) ^ NL;
-        // The lowest byte set here is the first zero byte of `x` (a byte
-        // above it may be set too, by the borrow).
-        let z = x.wrapping_sub(ONES) & !x & HIGH;
-        if z != 0 {
-            return Some(8 * i + (z.trailing_zeros() / 8) as usize);
+        x.wrapping_sub(ONES) & !x & HIGH
+    };
+    // Sixteen bytes at a time, then eight.
+    let (pairs, rest) = s.as_chunks::<16>();
+    for (i, p) in pairs.iter().enumerate() {
+        let (a, b) = p.split_at(8);
+        let (za, zb) = (
+            zero(a.try_into().expect("8")),
+            zero(b.try_into().expect("8")),
+        );
+        if za | zb != 0 {
+            let at = 16 * i;
+            return Some(if za != 0 {
+                at + (za.trailing_zeros() / 8) as usize
+            } else {
+                at + 8 + (zb.trailing_zeros() / 8) as usize
+            });
         }
     }
-    let at = 8 * words.len();
+    let base = 16 * pairs.len();
+    let (words, rest) = rest.as_chunks::<8>();
+    for (i, w) in words.iter().enumerate() {
+        let z = zero(w);
+        if z != 0 {
+            return Some(base + 8 * i + (z.trailing_zeros() / 8) as usize);
+        }
+    }
+    let at = base + 8 * words.len();
     rest.iter().position(|&c| c == b'\n').map(|p| at + p)
 }
 
