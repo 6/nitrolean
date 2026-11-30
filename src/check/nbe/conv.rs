@@ -10,6 +10,8 @@ use super::super::univ;
 use super::Nbe;
 use super::val::{Elim, Env, LIMIT, Sp, V, Val};
 
+/// The outcome of one lazy delta step: go on with the reduced pair, no
+/// definition left to unfold, or a verdict.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Continue,
@@ -24,7 +26,7 @@ fn pair(a: V, b: V) -> u64 {
 }
 
 /// Bits of `Nbe::pairs`: found definitionally equal, found not equal,
-/// found not equal by the arguments of one head (`lazy_delta_step`), found
+/// found not equal by the arguments of one head (`same_head_args_equal`), found
 /// alike and found not alike by `syn_eq`.
 const EQ: u8 = 1;
 const NEQ: u8 = 2;
@@ -80,25 +82,43 @@ impl PairCache {
 /// Minimum work to memoize a failed value comparison.
 const SYN_MEMO_MIN: u32 = 4;
 
-fn compare_hints(h_l: Hints, h_r: Hints) -> i32 {
-    match (h_l, h_r) {
-        (Hints::Regular(a), Hints::Regular(b)) => {
-            if a == b {
-                0
-            } else if a > b {
-                -1
-            } else {
-                1
-            }
-        }
-        (Hints::Opaque, Hints::Opaque) | (Hints::Abbrev, Hints::Abbrev) => 0,
-        (Hints::Opaque, _) => 1,
-        (_, Hints::Opaque) => -1,
-        (Hints::Abbrev, _) => -1,
-        (_, Hints::Abbrev) => 1,
+/// Which side of a lazy delta step unfolds.
+#[derive(Clone, Copy)]
+enum Unfold {
+    Left,
+    Right,
+    Both,
+}
+
+/// The side to unfold, by the reducibility hints of the definitions at
+/// the heads (Lean's `compare`): an abbreviation before anything else,
+/// anything before an opaque definition, and of two regular definitions
+/// the greater height, as it may unfold to the other. Equal hints unfold
+/// both.
+fn unfold_order(left: Hints, right: Hints) -> Unfold {
+    match (left, right) {
+        (Hints::Regular(a), Hints::Regular(b)) => match a.cmp(&b) {
+            std::cmp::Ordering::Greater => Unfold::Left,
+            std::cmp::Ordering::Less => Unfold::Right,
+            std::cmp::Ordering::Equal => Unfold::Both,
+        },
+        (Hints::Opaque, Hints::Opaque) | (Hints::Abbrev, Hints::Abbrev) => Unfold::Both,
+        (Hints::Opaque, _) | (_, Hints::Abbrev) => Unfold::Right,
+        (_, Hints::Opaque) | (Hints::Abbrev, _) => Unfold::Left,
     }
 }
 
+/// The spine of a neutral value: a constant or a free variable applied.
+#[inline]
+fn neutral_spine(v: Val) -> Option<Sp> {
+    match v {
+        Val::Const(_, _, sp) | Val::FVar(_, sp) => Some(sp),
+        _ => None,
+    }
+}
+
+/// The hints of `d`'s value; a constant other than a definition does not
+/// unfold, like an opaque one.
 fn decl_hints(d: &crate::env::Decl) -> Hints {
     match d.kind {
         DeclKind::Definition { hints, .. } => hints,
@@ -207,14 +227,19 @@ impl Nbe<'_> {
         self.pairs.get(pair(t, s))
     }
 
+    /// Record `bit` for the pair `t`, `s` (in either order).
     fn pset(&mut self, t: V, s: V, bit: u8) {
         self.pairs.insert(pair(t, s), bit);
     }
 
+    /// Whether `v` is a `Nat` or `String` literal.
     fn is_lit(v: &Val) -> bool {
         matches!(v, Val::Nat(..) | Val::NatBig(_) | Val::Str(_))
     }
 
+    /// Lean's `quick_is_def_eq`: a verdict from what is known of the pair,
+    /// a structural comparison, binders, sorts or literals, without
+    /// reduction; `None` if none applies.
     fn quick_is_def_eq(&mut self, t: V, s: V) -> R<Option<bool>> {
         if t == s {
             return Ok(Some(true));
@@ -370,9 +395,6 @@ impl Nbe<'_> {
     /// the head of `t` does not read: its body past its leading lambdas
     /// does not mention them.
     fn unused_positions(&mut self, t: V) -> u64 {
-        if !UNUSED_ARGS {
-            return 0;
-        }
         let Val::Const(n, _, _) = self.a.get(t) else {
             return 0;
         };
@@ -407,6 +429,10 @@ impl Nbe<'_> {
         m
     }
 
+    /// Whether the applications `t` and `s` of constants have equal spines,
+    /// compared from the last argument. For one constant, arguments that are
+    /// proofs (`prop_positions`) or that its value does not read
+    /// (`unused_positions`) are not compared.
     fn is_def_eq_args(&mut self, t: V, s: V) -> R<bool> {
         let (Val::Const(n, _, tsp), Val::Const(n_r, _, ssp)) = (self.a.get(t), self.a.get(s))
         else {
@@ -447,6 +473,8 @@ impl Nbe<'_> {
         Ok(true)
     }
 
+    /// η for functions: a λ `t` and a value `s` that is not one are equal
+    /// if the body of `t` equals `s` applied, under a new free variable.
     fn try_eta_expansion_core(&mut self, t: V, s: V) -> R<bool> {
         if self.binder_kind(t) == Some(true) && self.binder_kind(s) != Some(true) {
             let st_ = self.infer_value(s)?;
@@ -475,10 +503,14 @@ impl Nbe<'_> {
         }
     }
 
+    /// `try_eta_expansion_core` either way round.
     fn try_eta_expansion(&mut self, t: V, s: V) -> R<bool> {
         Ok(self.try_eta_expansion_core(t, s)? || self.try_eta_expansion_core(s, t)?)
     }
 
+    /// η for structures: `s` a fully applied constructor of a structure that
+    /// is not recursive, `t` of the same type, and each field of `s` equal
+    /// to the projection of `t`.
     fn try_eta_struct_core(&mut self, t: V, s: V) -> R<bool> {
         let Val::Const(fname, _, ssp) = self.a.get(s) else {
             return Ok(false);
@@ -522,6 +554,7 @@ impl Nbe<'_> {
         Ok(true)
     }
 
+    /// `try_eta_struct_core` either way round.
     fn try_eta_struct(&mut self, t: V, s: V) -> R<bool> {
         Ok(self.try_eta_struct_core(t, s)? || self.try_eta_struct_core(s, t)?)
     }
@@ -628,9 +661,6 @@ impl Nbe<'_> {
     /// past its arguments that type ends in a sort, or in an application
     /// of a constant whose type ends in a sort that is never `Prop`.
     fn surely_not_proof(&mut self, t: V) -> bool {
-        if !NOT_PROOF {
-            return false;
-        }
         let (c, sp) = match self.a.get(t) {
             Val::Const(c, _, sp) => (c, sp),
             // Types and literals.
@@ -690,11 +720,11 @@ impl Nbe<'_> {
         matches!(self.st.node(e), ExprNode::Sort(l) if univ::is_not_zero(&self.st, l))
     }
 
-    /// Lean's `try_unfold_proj_app`: a neutral headed by a projection.
+    /// Lean's `try_unfold_proj_app`: `e` reduced by core reduction if it is
+    /// a neutral value whose spine has a projection, and that changes it.
     fn try_unfold_proj_app(&mut self, e: V) -> R<Option<V>> {
-        let sp = match self.a.get(e) {
-            Val::Const(_, _, sp) | Val::FVar(_, sp) => sp,
-            _ => return Ok(None),
+        let Some(sp) = neutral_spine(self.a.get(e)) else {
+            return Ok(None);
         };
         if self.a.sp_has_proj(sp) {
             let n = self.whnf_core(e, false, false)?;
@@ -703,82 +733,85 @@ impl Nbe<'_> {
         Ok(None)
     }
 
-    /// Whether the arguments of two applications of the abbreviation `d`
-    /// (spines `a` and `b`) are worth comparing before unfolding: not when
-    /// `d` is an eliminator in disguise (a recursor, casesOn or matcher at
-    /// the head of its value) and they differ in something other than
-    /// neutral values or closures, which the eliminator would reduce.
-    fn probe_worth(&mut self, d: &crate::env::Decl, a: Sp, b: Sp) -> bool {
-        if self.abbrev_shape(d.name, 0) != SHAPE_ELIM {
+    /// Whether to compare the arguments of `d`'s two applications (spines
+    /// `a` and `b`) before unfolding both. It pays unless `d` only hands its
+    /// arguments to an eliminator (`elim_headed`) and the spines disagree
+    /// at a position where the eliminator could compute: there both sides
+    /// unfold anyway, and the comparison is spent work. A free variable
+    /// application or a λ closure stays as it is under an eliminator, so a
+    /// disagreement there does not count.
+    fn worth_probing_args(&mut self, d: &crate::env::Decl, a: Sp, b: Sp) -> bool {
+        if !self.elim_headed(d.name) {
             return true;
         }
-        if self.a.sp_has_proj(a) || self.a.sp_has_proj(b) {
-            return false;
-        }
-        let (mut xs, mut ys) = (Vec::new(), Vec::new());
-        if !self.a.args(a, &mut xs) || !self.a.args(b, &mut ys) || xs.len() != ys.len() {
-            return false;
-        }
-        let mut kind = 0;
-        for (&x, &y) in xs.iter().zip(&ys) {
-            if x == y {
-                continue;
-            }
-            let k = match (self.a.get(x), self.a.get(y)) {
-                (Val::Const(..) | Val::FVar(..), Val::Const(..) | Val::FVar(..)) => 1,
-                (Val::Lam(..) | Val::PiInfer(..), Val::Lam(..) | Val::PiInfer(..)) => 2,
-                _ => return false,
-            };
-            if kind != 0 && k != kind {
-                return false;
-            }
-            kind = k;
-        }
-        true
+        let n = self.a.sp_len(a).min(self.a.sp_len(b));
+        (0..n).all(|i| match (self.a.sp_elim(a, i), self.a.sp_elim(b, i)) {
+            (Elim::Arg(x), Elim::Arg(y)) => x == y || (self.inert(x) && self.inert(y)),
+            (x, y) => x == y,
+        })
     }
 
-    /// `SHAPE_ELIM` if the value of definition `n`, past its λs, is headed
-    /// by a recursor or (at most four definitions deep) by a definition
-    /// that is, else 0.
-    fn abbrev_shape(&mut self, n: crate::name::NameId, depth: u32) -> u8 {
-        if let Some(&k) = self.shapes.get(&n) {
-            return k;
+    /// Whether an eliminator leaves `v` as it is: an application of a free
+    /// variable, or a λ.
+    fn inert(&self, v: V) -> bool {
+        matches!(self.a.get(v), Val::FVar(..) | Val::Lam(..))
+    }
+
+    /// Whether the definition `n`, under its λs, is an application of a
+    /// recursor, directly or through a chain of at most `ELIM_HOPS`
+    /// definitions each of whose values is such an application of the next.
+    fn elim_headed(&mut self, n: crate::name::NameId) -> bool {
+        if let Some(&r) = self.elim_heads.get(&n) {
+            return r;
         }
-        let k = (|| {
-            let d = self.find(n)?;
-            let DeclKind::Definition { value, .. } = d.kind else {
-                return None;
+        let mut cur = n;
+        let mut r = false;
+        // A constant not visible yet may be later: no answer is kept then.
+        let mut keep = true;
+        for _ in 0..=ELIM_HOPS {
+            let Some(d) = self.find(cur) else {
+                keep = false;
+                break;
             };
-            if crate::env::is_lazy(value) {
-                return None;
+            if !matches!(d.kind, DeclKind::Definition { .. }) {
+                break;
             }
-            let mut b = value;
-            while let ExprNode::Lam(_, _, _, x) = self.st.node(b) {
-                b = x;
-            }
-            while let ExprNode::Proj(_, _, x) = self.st.node(b) {
-                b = x;
-            }
-            while let ExprNode::App(f, _) = self.st.node(b) {
-                b = f;
-            }
-            let ExprNode::Const(h, _) = self.st.node(b) else {
-                return None;
+            let Some(mut e) = self.unfold_value(&d) else {
+                break;
             };
-            match self.find(h)?.kind {
-                DeclKind::Recursor { .. } => Some(SHAPE_ELIM),
-                DeclKind::Definition { .. } if depth < 4 && h != n => {
-                    (self.abbrev_shape(h, depth + 1) == SHAPE_ELIM).then_some(SHAPE_ELIM)
+            while let ExprNode::Lam(_, _, _, body) = self.st.node(e) {
+                e = body;
+            }
+            while let ExprNode::App(f, _) = self.st.node(e) {
+                e = f;
+            }
+            let ExprNode::Const(h, _) = self.st.node(e) else {
+                break;
+            };
+            match self.find(h).map(|hd| hd.kind) {
+                Some(DeclKind::Recursor { .. }) => {
+                    r = true;
+                    break;
                 }
-                _ => None,
+                Some(DeclKind::Definition { .. }) if h != cur => cur = h,
+                None => {
+                    keep = false;
+                    break;
+                }
+                _ => break,
             }
-        })()
-        .unwrap_or(0);
-        self.shapes.insert(n, k);
-        k
+        }
+        if keep {
+            self.elim_heads.insert(n, r);
+        }
+        r
     }
 
-    /// Both sides come from core reduction or are prefixes of neutral values.
+    /// One step of lazy delta reduction (Lean's `lazy_delta_reduction_step`)
+    /// on values in weak head normal form for core reduction, or prefixes of
+    /// neutral values. `Unknown` if neither head is a definition to unfold;
+    /// else the side with the greater height unfolds (both, at equal heights)
+    /// and the step ends with `quick_is_def_eq` on the result.
     fn lazy_delta_reduction_step(&mut self, t: &mut V, s: &mut V) -> R<Step> {
         self.tick()?;
         self.decl_steps = self.decl_steps.saturating_add(1);
@@ -786,62 +819,19 @@ impl Nbe<'_> {
         let ds = self.delta_definition_forced(*s);
         match (dt, ds) {
             (None, None) => return Ok(Step::Unknown),
-            (Some(dt), None) => {
-                if let Some(s_r) = self.try_unfold_proj_app(*s)? {
-                    *s = s_r;
-                } else {
-                    *t = self.unfold_cheap(*t, dt)?;
-                }
-            }
-            (None, Some(ds)) => {
-                if let Some(t_r) = self.try_unfold_proj_app(*t)? {
-                    *t = t_r;
-                } else {
-                    *s = self.unfold_cheap(*s, ds)?;
-                }
-            }
-            (Some(dt), Some(ds)) => {
-                let c = compare_hints(decl_hints(dt), decl_hints(ds));
-                if c < 0 {
-                    *t = self.unfold_cheap(*t, dt)?;
-                } else if c > 0 {
-                    *s = self.unfold_cheap(*s, ds)?;
-                } else {
-                    if let (Val::Const(_, lt, tsp), Val::Const(_, ls, ssp)) =
-                        (self.a.get(*t), self.a.get(*s))
-                        && tsp != Sp::NIL
-                        && ssp != Sp::NIL
-                        && dt.name == ds.name
-                        && matches!(decl_hints(dt), Hints::Regular(_))
-                        && self.pf(*t, *s) & EQ_FAIL == 0
-                    {
-                        if self.is_def_eq_levels(lt, ls) && self.is_def_eq_args(*t, *s)? {
-                            return Ok(Step::Equal);
-                        }
-                        self.pset(*t, *s, EQ_FAIL);
-                    } else if let (Val::Const(_, lt, tsp), Val::Const(_, ls, ssp)) =
-                        (self.a.get(*t), self.a.get(*s))
-                        && tsp != Sp::NIL
-                        && ssp != Sp::NIL
-                        && dt.name == ds.name
-                        && !matches!(decl_hints(dt), Hints::Regular(_))
-                        && self.pf(*t, *s) & EQ_FAIL == 0
-                        && self.is_def_eq_levels(lt, ls)
-                        && self.probe_worth(dt, tsp, ssp)
-                    {
-                        // An abbreviation (an instance, a projection
-                        // function): Lean unfolds both sides, but often
-                        // the arguments agree, so they are compared first,
-                        // within a budget; out of it, both sides unfold.
-                        if self.attempt(ARGS_PROBE, |nb| nb.is_def_eq_args(*t, *s))? == Some(true) {
-                            return Ok(Step::Equal);
-                        }
-                        self.pset(*t, *s, EQ_FAIL);
+            (Some(dt), None) => self.unfold_against(t, dt, s)?,
+            (None, Some(ds)) => self.unfold_against(s, ds, t)?,
+            (Some(dt), Some(ds)) => match unfold_order(decl_hints(dt), decl_hints(ds)) {
+                Unfold::Left => *t = self.unfold_cheap(*t, dt)?,
+                Unfold::Right => *s = self.unfold_cheap(*s, ds)?,
+                Unfold::Both => {
+                    if dt.name == ds.name && self.same_head_args_equal(*t, *s, dt)? {
+                        return Ok(Step::Equal);
                     }
                     *t = self.unfold_cheap(*t, dt)?;
                     *s = self.unfold_cheap(*s, ds)?;
                 }
-            }
+            },
         }
         Ok(match self.quick_is_def_eq(*t, *s)? {
             Some(true) => Step::Equal,
@@ -850,6 +840,50 @@ impl Nbe<'_> {
         })
     }
 
+    /// The step where only `v` has a definition `d` at its head: the other
+    /// side `other` is first reduced if it is a projection application
+    /// (Lean's `try_unfold_proj_app`), else `v` unfolds.
+    #[inline]
+    fn unfold_against(&mut self, v: &mut V, d: &crate::env::Decl, other: &mut V) -> R<()> {
+        match self.try_unfold_proj_app(*other)? {
+            Some(o) => *other = o,
+            None => *v = self.unfold_cheap(*v, d)?,
+        }
+        Ok(())
+    }
+
+    /// Whether two applications `t` and `s` of the one definition `d`, about
+    /// to unfold both, are equal by their levels and arguments alone. A
+    /// pair once found not to be (`EQ_FAIL`) is not compared again. Lean
+    /// compares the arguments of regular definitions only; those of an
+    /// abbreviation (an instance, a projection function) often agree as
+    /// well, so they are compared too when `worth_probing_args` says so,
+    /// within `ARGS_PROBE` steps.
+    fn same_head_args_equal(&mut self, t: V, s: V, d: &crate::env::Decl) -> R<bool> {
+        let (Val::Const(_, lt, tsp), Val::Const(_, ls, ssp)) = (self.a.get(t), self.a.get(s))
+        else {
+            return Ok(false);
+        };
+        if tsp == Sp::NIL || ssp == Sp::NIL || self.pf(t, s) & EQ_FAIL != 0 {
+            return Ok(false);
+        }
+        if matches!(decl_hints(d), Hints::Regular(_)) {
+            if self.is_def_eq_levels(lt, ls) && self.is_def_eq_args(t, s)? {
+                return Ok(true);
+            }
+        } else {
+            if !self.is_def_eq_levels(lt, ls) || !self.worth_probing_args(d, tsp, ssp) {
+                return Ok(false);
+            }
+            if self.attempt(ARGS_PROBE, |nb| nb.is_def_eq_args(t, s))? == Some(true) {
+                return Ok(true);
+            }
+        }
+        self.pset(t, s, EQ_FAIL);
+        Ok(false)
+    }
+
+    /// Whether `t` is the literal `0` or the constant `Nat.zero`.
     fn is_nat_zero(&self, t: V) -> bool {
         match self.a.get(t) {
             Val::Const(n, ls, Sp::NIL) => Some(n) == self.ext.nat_zero && ls == LevelList::EMPTY,
@@ -858,6 +892,8 @@ impl Nbe<'_> {
         }
     }
 
+    /// The predecessor of `t` if `t` is a nonzero literal or `Nat.succ`
+    /// applied to one argument.
     fn is_nat_succ(&mut self, t: V) -> Option<V> {
         match self.a.get(t) {
             Val::Nat(lo, hi) => {
@@ -882,6 +918,8 @@ impl Nbe<'_> {
         }
     }
 
+    /// Lean's `is_def_eq_offset`: two zeros are equal, two successors are
+    /// equal as their predecessors are; anything else is left to the caller.
     fn is_def_eq_offset(&mut self, t: V, s: V) -> R<Option<bool>> {
         if self.ext.nat.is_none() {
             return Ok(None);
@@ -897,6 +935,10 @@ impl Nbe<'_> {
         Ok(None)
     }
 
+    /// Lean's `lazy_delta_reduction`: unfold definitions on either side,
+    /// trying `Nat` offsets and literal arithmetic before each step, until
+    /// a verdict or no definition is left at either head (`None`, with `t`
+    /// and `s` the pair reached).
     fn lazy_delta_reduction(&mut self, t: &mut V, s: &mut V) -> R<Option<bool>> {
         loop {
             if let Some(r) = self.is_def_eq_offset(*t, *s)? {
@@ -918,6 +960,11 @@ impl Nbe<'_> {
         }
     }
 
+    /// Lean's `lazy_delta_proj_reduction`: the structures `t` and `s` of two
+    /// projections onto field `idx` of `sname` unfold step by step until a
+    /// step finds them equal (`true`), or no definition is left or a step
+    /// finds them different. Then the fields, if both project, else the
+    /// structures reached are compared.
     fn lazy_delta_proj_reduction(
         &mut self,
         t: &mut V,
@@ -941,6 +988,8 @@ impl Nbe<'_> {
         }
     }
 
+    /// A string literal `t` against `String.ofList` applied: the literal
+    /// as constructors, compared with `s`.
     fn try_string_lit_expansion_core(&mut self, t: V, s: V) -> R<Option<bool>> {
         let Some(x) = self.ext.string() else {
             return Ok(None);
@@ -960,6 +1009,7 @@ impl Nbe<'_> {
         Ok(None)
     }
 
+    /// `try_string_lit_expansion_core` either way round.
     fn try_string_lit_expansion(&mut self, t: V, s: V) -> R<Option<bool>> {
         if let Some(r) = self.try_string_lit_expansion_core(t, s)? {
             return Ok(Some(r));
@@ -967,6 +1017,9 @@ impl Nbe<'_> {
         self.try_string_lit_expansion_core(s, t)
     }
 
+    /// Lean's `is_def_eq_unit_like`: values of a structure that is not
+    /// recursive and has a constructor without fields are equal when their
+    /// types are.
     fn is_def_eq_unit_like(&mut self, t: V, s: V) -> R<bool> {
         let tt = self.infer_value(t)?;
         let t_type = self.whnf(tt)?;
@@ -987,16 +1040,14 @@ impl Nbe<'_> {
         self.is_def_eq(t_type, ts)
     }
 
+    /// Whether `e` is the constant `Bool.true`.
     fn is_bool_true(&self, e: V) -> bool {
         matches!(self.a.get(e), Val::Const(n, ls, Sp::NIL) if Some(n) == self.ext.bool_true && ls == LevelList::EMPTY)
     }
 
     /// The spine and field of a neutral ending in a projection.
     fn proj_tail(&self, head: Val) -> Option<(Sp, u32, crate::name::NameId, u32)> {
-        let sp = match head {
-            Val::Const(_, _, sp) | Val::FVar(_, sp) => sp,
-            _ => return None,
-        };
+        let sp = neutral_spine(head)?;
         if sp == Sp::NIL {
             return None;
         }
@@ -1032,6 +1083,9 @@ impl Nbe<'_> {
         Ok(equal)
     }
 
+    /// The rest of Lean's `is_def_eq_core`, past core reduction: proof
+    /// irrelevance, lazy delta reduction, then same heads, projections,
+    /// applications, η and the special cases.
     fn is_def_eq_after_whnf(&mut self, mut tn: V, mut sn: V) -> R<bool> {
         if let Some(r) = self.is_def_eq_proof_irrel(tn, sn)? {
             return Ok(r);
@@ -1155,17 +1209,10 @@ impl Nbe<'_> {
     }
 }
 
-/// Whether arguments a definition's body does not read are left out when
-/// two applications of it are compared (`unused_positions`).
-const UNUSED_ARGS: bool = true;
-
 /// Values in the arena past which heavy declarations also compare by
 /// names (`is_def_eq_memo`): naming costs more than it saves until the
 /// arena grows.
 const NAMES_AFTER: usize = 1 << 20;
-
-/// Whether proof irrelevance first asks `surely_not_proof`.
-const NOT_PROOF: bool = true;
 
 /// Lazy delta steps after which a declaration counts as heavy, and
 /// definitional equality also goes by names (`is_def_eq`).
@@ -1175,8 +1222,8 @@ pub(super) const HEAVY_STEPS: u32 = 1 << 10;
 /// to be found equal before both sides unfold.
 const ARGS_PROBE: u64 = 1024;
 
-/// `abbrev_shape` of an eliminator in disguise.
-const SHAPE_ELIM: u8 = 4;
+/// Definitions `elim_headed` follows from one to the next.
+const ELIM_HOPS: u32 = 4;
 
 /// Bound on the nodes one structural comparison may visit.
 const SYN_BUDGET: u32 = 1 << 12;
