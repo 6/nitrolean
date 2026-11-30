@@ -43,7 +43,7 @@ const PERIOD: u64 = 1000003;
 const MPERIOD: u64 = 20011;
 
 /// Generic events, then Intel ones (perf's names for this CPU's events,
-/// where it knows them), then the top-down group. Kept if they count on
+/// where it knows them), then the top-down group, then Arm PMUv3 ones. Kept if they count on
 /// `true`.
 const CANDIDATES: &[&str] = &[
     "cycles:u",
@@ -77,6 +77,26 @@ const CANDIDATES: &[&str] = &[
     "machine_clears.count:u",
     "int_misc.recovery_cycles:u",
     "{slots,topdown-retiring,topdown-bad-spec,topdown-fe-bound,topdown-be-bound}",
+    // Arm PMUv3 (perf's names on Neoverse cores): refills by level, page
+    // walks, mispredicts and frontend/backend stall cycles.
+    "l1d_cache_refill:u",
+    "l1i_cache_refill:u",
+    "l2d_cache:u",
+    "l2d_cache_refill:u",
+    "l2d_cache_lmiss_rd:u",
+    "l3d_cache_refill:u",
+    "ll_cache_miss_rd:u",
+    "mem_access:u",
+    "l1d_tlb_refill:u",
+    "l2d_tlb_refill:u",
+    "dtlb_walk:u",
+    "itlb_walk:u",
+    "br_mis_pred_retired:u",
+    "stall_frontend:u",
+    "stall_backend:u",
+    "stall_backend_mem:u",
+    "stall_slot_frontend:u",
+    "stall_slot_backend:u",
     "page-faults",
     "task-clock",
     "context-switches",
@@ -317,6 +337,9 @@ pub fn profile(out: &Path, raw: &Path, input: &Path, w: &Path, nl: &Path) -> Res
         "mem_load_retired.l2_miss:u",
         "branch-misses:u",
         "dtlb_load_misses.walk_completed:u",
+        "l2d_cache_refill:u",
+        "br_mis_pred_retired:u",
+        "dtlb_walk:u",
     ]
     .iter()
     .filter(|e| evs.iter().any(|x| x == *e))

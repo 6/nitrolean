@@ -26,6 +26,9 @@ use anyhow::{Context, Result, bail};
 /// The events, without their level.
 const EVENTS: [&str; 2] = ["mem_load_retired.l2_miss", "br_misp_retired.all_branches"];
 
+/// Arm PMUv3 events, tried when none of `EVENTS` is taken.
+const ARM_EVENTS: [&str; 3] = ["l2d_cache_refill", "br_mis_pred_retired", "dtlb_walk"];
+
 /// The levels tried, most precise first.
 const LEVELS: [&str; 3] = ["upp", "up", "u"];
 
@@ -179,17 +182,38 @@ fn first_lines(err: &[u8]) -> String {
     out
 }
 
-/// Each event at the most precise level perf takes on a small command.
+/// Each event at the most precise level perf takes on a small command:
+/// those of `EVENTS`, or else those of `ARM_EVENTS`.
 fn probe(perf: &Path, period: u64, raw: &Path, notes: &mut Vec<String>) -> Result<Vec<String>> {
     let data = raw.join("perf-lines-probe.data");
     let mut out = Vec::new();
-    for base in EVENTS {
+    probe_list(perf, period, &data, &EVENTS, &mut out, notes)?;
+    if out.is_empty() {
+        probe_list(perf, period, &data, &ARM_EVENTS, &mut out, notes)?;
+    }
+    let _ = fs::remove_file(&data);
+    // perf record keeps a file it overwrites as FILE.old.
+    let _ = fs::remove_file(data.with_extension("data.old"));
+    Ok(out)
+}
+
+/// Adds to `out` each event of `list` at the most precise level perf
+/// takes, recording into `data`.
+fn probe_list(
+    perf: &Path,
+    period: u64,
+    data: &Path,
+    list: &[&str],
+    out: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    for base in list {
         let mut taken = false;
         for lvl in LEVELS {
             let ev = format!("{base}:{lvl}");
             let o = Command::new(perf)
                 .args(["record", "-q", "-e", &ev, "-c", &period.to_string(), "-o"])
-                .arg(&data)
+                .arg(data)
                 .args([
                     "--",
                     "sh",
@@ -214,10 +238,7 @@ fn probe(perf: &Path, period: u64, raw: &Path, notes: &mut Vec<String>) -> Resul
             notes.push(format!("{base}: no level taken; left out"));
         }
     }
-    let _ = fs::remove_file(&data);
-    // perf record keeps a file it overwrites as FILE.old.
-    let _ = fs::remove_file(data.with_extension("data.old"));
-    Ok(out)
+    Ok(())
 }
 
 /// Records the command with `events` together, or else with each alone;
