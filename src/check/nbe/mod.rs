@@ -227,8 +227,8 @@ pub struct Nbe<'e> {
     stop: u64,
     /// Set when an attempt ran out of steps, until it ends.
     stopped: bool,
-    /// The shape of the value of a definition (`abbrev_shape`).
-    shapes: IdMap<NameId, u8>,
+    /// Whether a definition is an application of a recursor (`elim_headed`).
+    elim_heads: IdMap<NameId, bool>,
     /// What constants are for `cases_direct` (`cases.rs`).
     case_shapes: cases::CaseShapes,
     /// Terms the store holds for values read from `.olean` files.
@@ -373,7 +373,7 @@ impl<'e> Nbe<'e> {
             ticks: 0,
             stop: u64::MAX,
             stopped: false,
-            shapes: IdMap::default(),
+            elim_heads: IdMap::default(),
             case_shapes: Default::default(),
             read_exprs: 0,
             bvar_use: IdMap::default(),
