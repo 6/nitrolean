@@ -19,6 +19,14 @@ use crate::util::{exit_with, glob_match, root};
 pub const ALLOW_FILE: &str = "xtask/public-check.allow";
 
 const README_LINE: &str = "`nitrolean` - Independent Lean 4 proof checker in Rust, focused on speed and low memory use (work in progress)";
+const RELATED_LINE: &str = "Related work: Lean's reference kernel, lean4lean, nanoda, gruszka, nano-lean and the Lean Kernel Arena.";
+/// The whole of README.md: README_LINE, a blank line, then RELATED_LINE.
+const README_TEXT: &str = concat!(
+    "`nitrolean` - Independent Lean 4 proof checker in Rust, focused on speed and low memory use (work in progress)",
+    "\n\n",
+    "Related work: Lean's reference kernel, lean4lean, nanoda, gruszka, nano-lean and the Lean Kernel Arena.",
+    "\n"
+);
 const BOT_TRAILER: &str = "Co-Authored-By: 6[bot] <129682364+6[bot]@users.noreply.github.com>";
 const HOME_PATHS: &str = "/(home|Users)/[A-Za-z0-9_]";
 const IPV4: &str = r"\b([0-9]{1,3}\.){3}[0-9]{1,3}\b";
@@ -86,15 +94,14 @@ fn git_lines(dir: &Path, args: &[&str], sep: u8) -> Vec<String> {
 pub fn check(dir: &Path, range: Option<&str>) -> Result<Report> {
     let mut errors = Vec::new();
 
-    // 1. README.md is exactly one line, ending in a newline.
+    // 1. README.md is exactly README_TEXT: three lines, ending in a newline.
     match fs::read(dir.join("README.md")) {
         Err(_) => errors.push("README.md is missing".into()),
         Ok(data) => {
-            let stripped = data.strip_suffix_all(b'\n');
-            let lines = data.iter().filter(|&&b| b == b'\n').count();
-            if stripped != README_LINE.as_bytes() || lines != 1 {
+            if data != README_TEXT.as_bytes() {
                 errors.push(format!(
-                    "README.md must be exactly the one line '{README_LINE}'"
+                    "README.md must be exactly the three lines '{README_LINE}', \
+                     a blank line and '{RELATED_LINE}'"
                 ));
             }
         }
@@ -244,24 +251,6 @@ pub fn check(dir: &Path, range: Option<&str>) -> Result<Report> {
     Ok(Report { errors, ok_line })
 }
 
-trait StripAll {
-    fn strip_suffix_all(&self, b: u8) -> &[u8];
-}
-
-impl StripAll for Vec<u8> {
-    /// Without its trailing `b` bytes, as `$(cat FILE)` drops newlines.
-    fn strip_suffix_all(&self, b: u8) -> &[u8] {
-        let mut s = &self[..];
-        while let [rest @ .., last] = s {
-            if *last != b {
-                break;
-            }
-            s = rest;
-        }
-        s
-    }
-}
-
 /// In a temporary git repository, a clean tree passes, and one planted
 /// violation of each kind is caught. Planted paths and addresses are joined
 /// at run time so that this file passes the check itself.
@@ -388,7 +377,11 @@ fn self_test_in(tmp: &Path) -> Result<usize> {
         ALLOW_FILE,
         "# test allowlist\nallowed.bin\nbig-allowed.txt  # trailing comment\n",
     )?;
-    t.write("README.md", format!("{README_LINE}\n"))?;
+    anyhow::ensure!(
+        README_TEXT == format!("{README_LINE}\n\n{RELATED_LINE}\n"),
+        "README_TEXT is not README_LINE, a blank line and RELATED_LINE"
+    );
+    t.write("README.md", README_TEXT)?;
     t.write(
         "notes.txt",
         "documentation address 192.0.2.17, version 4.36.0\n",
@@ -399,16 +392,25 @@ fn self_test_in(tmp: &Path) -> Result<usize> {
 
     t.expect_pass("clean tree")?;
 
-    t.write("README.md", format!("{README_LINE}\nmore\n"))?;
-    t.expect_fail("README with two lines", "README.md must be exactly")?;
+    t.write("README.md", format!("{README_LINE}\n"))?;
+    t.expect_fail(
+        "README with only the first line",
+        "README.md must be exactly",
+    )?;
 
-    t.write("README.md", README_LINE)?;
+    t.write("README.md", format!("{README_TEXT}more\n"))?;
+    t.expect_fail("README with an extra line", "README.md must be exactly")?;
+
+    t.write("README.md", format!("{README_LINE}\n{RELATED_LINE}\n"))?;
+    t.expect_fail("README without the blank line", "README.md must be exactly")?;
+
+    t.write("README.md", README_TEXT.trim_end())?;
     t.expect_fail(
         "README without a final newline",
         "README.md must be exactly",
     )?;
 
-    t.write("README.md", format!("{}\n", README_LINE.replace('`', "")))?;
+    t.write("README.md", README_TEXT.replace('`', ""))?;
     t.expect_fail("README without the backticks", "README.md must be exactly")?;
 
     t.plant("a.txt", concat!("see /ho", "me/alice/x"))?;
