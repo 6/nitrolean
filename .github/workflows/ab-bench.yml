@@ -25,7 +25,8 @@ name: A/B benchmark
 #   runners have). `candidate_x86_cpu` and `candidate_arm_cpu`, when set,
 #   build B for another target-cpu than A, so that one commit can be
 #   measured against itself built two ways.
-#   With `candidate_bin`, B is not built (see below).
+#   A side taken from a branch (`baseline_bin`, `candidate_bin`) is not
+#   built (see below).
 # - measure-x86 and measure-arm: `jobs` machines per architecture (a
 #   matrix; GitHub queues what exceeds the account's concurrent jobs). Each
 #   records its CPU model and which of `perf stat -e instructions:u` and
@@ -53,21 +54,27 @@ name: A/B benchmark
 #     output: identical in every run.
 #   The summary also gives the time from dispatch to result.
 #
-# Candidate binaries (`candidate_bin`, instead of `candidate`): the name of
-# a branch of this repository (any name) that holds binaries, not source:
-# `nitrolean-x86_64` and/or `nitrolean-aarch64` at its root, and a
-# `SHA256SUMS` (sha256sum's format) listing those files. setup pins the
-# branch's commit and checks every binary on it against SHA256SUMS; each
-# measuring job then fetches its architecture's binary at that commit
-# (`cargo xtask ab-ci fetch-bin`), checks its SHA-256 again, makes it
-# executable and measures it as B. Any mismatch, a binary SHA256SUMS does
-# not list, a listed file that is missing, or the branch moving during the
-# run fails the run. A is built from `base` as usual. An architecture the
-# branch has no binary for is not built or measured, and the summary says
-# so; if no architecture asked for has one, setup fails. The summary names
-# B "candidate <branch> (<SHA-256 prefix>)". `candidate_bolt`,
-# `candidate_x86_cpu` and `candidate_arm_cpu` do not apply. A's and B's
-# output must still be the same in every run.
+# Binaries from a branch (`baseline_bin` instead of `base`, `candidate_bin`
+# instead of `candidate`): the name of a branch of this repository (any
+# name) that holds binaries, not source, at its root, with a `SHA256SUMS`
+# (sha256sum's format) listing them. Naming rule:
+# - a branch named by one side only holds `nitrolean-<arch>`;
+# - a branch named by both baseline_bin and candidate_bin holds
+#   `nitrolean-<arch>-A` (the baseline) and `nitrolean-<arch>-B` (the
+#   candidate);
+# where <arch> is x86_64 or aarch64. Only the architectures asked for (`arch`)
+# are needed: an aarch64-only branch works with arch arm, and setup fails,
+# naming the missing file, if another is asked for. setup pins each branch's
+# commit and checks the files needed against SHA256SUMS; each measuring job
+# then fetches its architecture's files at that commit (`cargo xtask ab-ci
+# fetch-bin`), checks their SHA-256 again, makes them executable and
+# measures them. A mismatch, a file SHA256SUMS does not list, or a branch
+# moving during the run fails the run. A side not taken from a branch is
+# built as above. The summary names such a side "baseline <branch>
+# (<SHA-256 prefix>)" or "candidate <branch> (<SHA-256 prefix>)".
+# `candidate_bolt`, `candidate_x86_cpu` and `candidate_arm_cpu` do not apply
+# with candidate_bin. A's and B's output must still be the same in every
+# run.
 #
 # Each step that does more than run one command is a `cargo xtask ab-ci`
 # command (xtask/src/ab_ci.rs), the measuring tools `cargo xtask bench`
@@ -90,8 +97,11 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: Base ref (A), a branch, tag or commit (e.g. main, main~5)
+        description: Base ref (A), a branch, tag or commit (e.g. main, main~5); not used with baseline_bin
         default: main
+      baseline_bin:
+        description: "baseline_bin: a branch holding the baseline's nitrolean binaries and SHA256SUMS; A is taken from it instead of built"
+        default: ""
       candidate:
         description: Candidate ref (B); leave empty with candidate_bin
         default: ""
@@ -139,7 +149,7 @@ on:
         description: rustc target-cpu for B's aarch64 build only (default, or e.g. neoverse-n2); empty for arm_cpu
         default: ""
 
-run-name: "A/B: ${{ inputs.base }} vs ${{ inputs.candidate_bin != '' && format('candidate {0}', inputs.candidate_bin) || inputs.candidate }}${{ inputs.candidate_bolt && ' +BOLT' || '' }} ${{ inputs.candidate_flags }} (${{ inputs.slice }}, ${{ inputs.arch }}, ${{ inputs.jobs }} jobs)"
+run-name: "A/B: ${{ inputs.baseline_bin != '' && format('baseline {0}', inputs.baseline_bin) || inputs.base }} vs ${{ inputs.candidate_bin != '' && format('candidate {0}', inputs.candidate_bin) || inputs.candidate }}${{ inputs.candidate_bolt && ' +BOLT' || '' }} ${{ inputs.candidate_flags }} (${{ inputs.slice }}, ${{ inputs.arch }}, ${{ inputs.jobs }} jobs)"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.run_id }}
@@ -166,13 +176,20 @@ jobs:
     outputs:
       # Whether one build serves both sides (same commit, same build).
       same: ${{ steps.s.outputs.same }}
-      # The sides the build jobs build (["A"] or ["A","B"]).
+      # The sides the build jobs build (["A"], ["B"], ["A","B"] or []), and
+      # whether there is any.
       sides: ${{ steps.s.outputs.sides }}
+      build: ${{ steps.s.outputs.build }}
       # Whether each architecture is built and measured.
       run_x86: ${{ steps.s.outputs.run_x86 }}
       run_arm: ${{ steps.s.outputs.run_arm }}
-      # The candidate_bin branch (empty if none) and its binaries'
-      # SHA-256 (empty for an architecture it lacks).
+      # The baseline_bin and candidate_bin branches (empty if none), their
+      # binaries' SHA-256 (empty for an architecture not run), and whether
+      # both name the same branch.
+      bin_shared: ${{ steps.s.outputs.bin_shared }}
+      baseline_bin: ${{ steps.s.outputs.baseline_bin }}
+      baseline_bin_x86: ${{ steps.s.outputs.baseline_bin_x86 }}
+      baseline_bin_arm: ${{ steps.s.outputs.baseline_bin_arm }}
       candidate_bin: ${{ steps.s.outputs.candidate_bin }}
       candidate_bin_x86: ${{ steps.s.outputs.candidate_bin_x86 }}
       candidate_bin_arm: ${{ steps.s.outputs.candidate_bin_arm }}
@@ -196,6 +213,7 @@ jobs:
         env:
           BASE: ${{ inputs.base }}
           CANDIDATE: ${{ inputs.candidate }}
+          BASELINE_BIN: ${{ inputs.baseline_bin }}
           CANDIDATE_BIN: ${{ inputs.candidate_bin }}
           ARCH: ${{ inputs.arch }}
           BOLT: ${{ inputs.candidate_bolt }}
@@ -263,7 +281,7 @@ jobs:
 
   build-x86:
     needs: setup
-    if: needs.setup.outputs.run_x86 == 'true'
+    if: needs.setup.outputs.run_x86 == 'true' && needs.setup.outputs.build == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -281,7 +299,7 @@ jobs:
 
   build-arm:
     needs: setup
-    if: needs.setup.outputs.run_arm == 'true'
+    if: needs.setup.outputs.run_arm == 'true' && needs.setup.outputs.build == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     strategy:
@@ -299,6 +317,11 @@ jobs:
 
   measure-x86:
     needs: [setup, export, build-x86]
+    # build-x86 is skipped when both sides come from branches.
+    if: >-
+      !cancelled() && needs.setup.outputs.run_x86 == 'true' &&
+      needs.export.result == 'success' &&
+      (needs.build-x86.result == 'success' || needs.build-x86.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
@@ -316,11 +339,19 @@ jobs:
           candidate_flags: ${{ inputs.candidate_flags }}
           full_key: ${{ needs.setup.outputs.full_key }}
           rep25s_key: ${{ needs.setup.outputs.rep25s_key }}
+          bin_shared: ${{ needs.setup.outputs.bin_shared }}
+          baseline_bin: ${{ needs.setup.outputs.baseline_bin }}
+          baseline_bin_sha: ${{ needs.setup.outputs.base_sha }}
           candidate_bin: ${{ needs.setup.outputs.candidate_bin }}
           candidate_bin_sha: ${{ needs.setup.outputs.candidate_sha }}
 
   measure-arm:
     needs: [setup, export, build-arm]
+    # build-arm is skipped when both sides come from branches.
+    if: >-
+      !cancelled() && needs.setup.outputs.run_arm == 'true' &&
+      needs.export.result == 'success' &&
+      (needs.build-arm.result == 'success' || needs.build-arm.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
     strategy:
@@ -338,6 +369,9 @@ jobs:
           candidate_flags: ${{ inputs.candidate_flags }}
           full_key: ${{ needs.setup.outputs.full_key }}
           rep25s_key: ${{ needs.setup.outputs.rep25s_key }}
+          bin_shared: ${{ needs.setup.outputs.bin_shared }}
+          baseline_bin: ${{ needs.setup.outputs.baseline_bin }}
+          baseline_bin_sha: ${{ needs.setup.outputs.base_sha }}
           candidate_bin: ${{ needs.setup.outputs.candidate_bin }}
           candidate_bin_sha: ${{ needs.setup.outputs.candidate_sha }}
 
@@ -363,6 +397,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE: ${{ inputs.base }}
           CANDIDATE: ${{ inputs.candidate }}
+          BASELINE_BIN: ${{ needs.setup.outputs.baseline_bin }}
+          BASELINE_BIN_X86: ${{ needs.setup.outputs.baseline_bin_x86 }}
+          BASELINE_BIN_ARM: ${{ needs.setup.outputs.baseline_bin_arm }}
           CANDIDATE_BIN: ${{ needs.setup.outputs.candidate_bin }}
           CANDIDATE_BIN_X86: ${{ needs.setup.outputs.candidate_bin_x86 }}
           CANDIDATE_BIN_ARM: ${{ needs.setup.outputs.candidate_bin_arm }}

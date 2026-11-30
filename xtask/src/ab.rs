@@ -269,11 +269,19 @@ pub fn summary(a: Args) -> Result<()> {
     macro_rules! w { ($($t:tt)*) => { let _ = writeln!(md, $($t)*); } }
     let short = |x: String| x.chars().take(12).collect::<String>();
     w!("## A/B benchmark\n");
-    w!(
-        "- A (base): `{}` = `{}`",
-        s(&build, "base_ref"),
-        short(s(&build, "base_sha"))
-    );
+    let base_bin = s(&build, "base_bin");
+    if base_bin.is_empty() {
+        w!(
+            "- A (base): `{}` = `{}`",
+            s(&build, "base_ref"),
+            short(s(&build, "base_sha"))
+        );
+    } else {
+        w!(
+            "- A (base): {base_bin}, at `{}`",
+            short(s(&build, "base_sha"))
+        );
+    }
     let flags = s(&build, "candidate_flags");
     let flags = if flags.is_empty() {
         String::new()
@@ -292,10 +300,6 @@ pub fn summary(a: Args) -> Result<()> {
             "- B (candidate): {cand_bin}, at `{}`{flags}",
             short(s(&build, "candidate_sha"))
         );
-    }
-    let skipped = s(&build, "skipped");
-    if !skipped.is_empty() {
-        w!("- skipped: {skipped}");
     }
     if let Some(Value::Object(bins)) = build.get("binaries") {
         for (k, v) in bins {
