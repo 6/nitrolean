@@ -19,12 +19,12 @@ use crate::util::{exit_with, glob_match, root};
 pub const ALLOW_FILE: &str = "xtask/public-check.allow";
 
 const README_LINE: &str = "`nitrolean` - Independent Lean 4 proof checker in Rust, focused on speed and low memory use (work in progress)";
-const RELATED_LINE: &str = "Related work: Lean's reference kernel, lean4lean, nanoda, gruszka, nano-lean and the Lean Kernel Arena.";
+const RELATED_LINE: &str = "Related work: [Lean's reference kernel](https://github.com/leanprover/lean4/tree/master/src/kernel), [lean4lean](https://github.com/digama0/lean4lean), [nanoda](https://github.com/ammkrn/nanoda_lib), [gruszka](https://github.com/jasisz/gruszka), [nano-lean](https://github.com/sdiehl/nano-lean) and the [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena).";
 /// The whole of README.md: README_LINE, a blank line, then RELATED_LINE.
 const README_TEXT: &str = concat!(
     "`nitrolean` - Independent Lean 4 proof checker in Rust, focused on speed and low memory use (work in progress)",
     "\n\n",
-    "Related work: Lean's reference kernel, lean4lean, nanoda, gruszka, nano-lean and the Lean Kernel Arena.",
+    "Related work: [Lean's reference kernel](https://github.com/leanprover/lean4/tree/master/src/kernel), [lean4lean](https://github.com/digama0/lean4lean), [nanoda](https://github.com/ammkrn/nanoda_lib), [gruszka](https://github.com/jasisz/gruszka), [nano-lean](https://github.com/sdiehl/nano-lean) and the [Lean Kernel Arena](https://github.com/leanprover/lean-kernel-arena).",
     "\n"
 );
 const BOT_TRAILER: &str = "Co-Authored-By: 6[bot] <129682364+6[bot]@users.noreply.github.com>";
