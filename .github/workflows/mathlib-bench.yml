@@ -43,6 +43,21 @@ name: Mathlib benchmark
 # `counter: perf` or `perf-u` on such a runner becomes `none`, a run whose
 # perf stat fails to start is timed again without it, and the summary says
 # so in a note; wall time, CPU time and peak RSS are measured as usual.
+#
+# nitrolean from a branch (`nitrolean_bin`): the name of a branch of this
+# repository (any name) that holds binaries, not source: `bin/<arch>`,
+# where <arch> is x86_64 or aarch64 (`nitrolean-<arch>` at the root is read
+# too when there is no `bin/<arch>`), and at the root a `SHA256SUMS`
+# (sha256sum's format) naming them by those paths (e.g. "<sha256>
+# bin/aarch64"), as for the A/B benchmark's `candidate_bin`. nitrolean is
+# then not built: each job pins the branch's commit when it starts, fetches
+# its architecture's binary at that commit, checks its SHA-256 against
+# SHA256SUMS, makes it executable and measures it. A mismatch, a file
+# SHA256SUMS does not list, or the branch moving after the job started
+# fails the run. Only the architectures asked for (`arch`) are needed. The
+# rustc flags do not apply to it; the summary names it "nitrolean from
+# <branch> (<SHA-256 prefix>)" instead of the commit checked out. `profile`
+# cannot be true with nitrolean_bin (a stripped binary has no symbols).
 
 on:
   workflow_dispatch:
@@ -76,6 +91,9 @@ on:
         type: choice
         options: ["false", "true"]
         default: "false"
+      nitrolean_bin:
+        description: "nitrolean_bin: a branch holding nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; nitrolean is taken from it instead of built"
+        default: ""
   # On a pull request that changes the benchmark: the rep25s slice, x86_64.
   pull_request:
     paths:
@@ -130,6 +148,7 @@ jobs:
           rounds: ${{ inputs.rounds || '5' }}
           hyperfine_runs: ${{ inputs.hyperfine_runs || '3' }}
           profile: ${{ inputs.profile || 'false' }}
+          nitrolean_bin: ${{ inputs.nitrolean_bin }}
 
   aarch64:
     if: github.event_name == 'workflow_dispatch' && inputs.arch != 'x86_64'
@@ -146,3 +165,4 @@ jobs:
           rounds: ${{ inputs.rounds }}
           hyperfine_runs: ${{ inputs.hyperfine_runs }}
           profile: ${{ inputs.profile }}
+          nitrolean_bin: ${{ inputs.nitrolean_bin }}
