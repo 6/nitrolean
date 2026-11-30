@@ -80,7 +80,7 @@ pub fn main(cmd: Cmd) -> Result<()> {
             commit,
             arch,
             out,
-        } => fetch_bin(&branch, &commit, &arch, &out),
+        } => fetch_bin(&branch, &commit, &arch, &out).map(|_| ()),
         Cmd::Probe => probe(),
         Cmd::Slices => slices(),
         Cmd::Quadruples => quadruples(),
@@ -489,8 +489,8 @@ fn branch_bin(branch: &str, commit: &str, arch: &str) -> Result<(String, Vec<u8>
 
 /// Fetches `branch` (one commit deep) from origin, checks that it is still
 /// at `commit` when given, and writes its binary for `arch` (`branch_bin`)
-/// to `out`, executable, once its SHA-256 matches SHA256SUMS.
-fn fetch_bin(branch: &str, commit: &str, arch: &str, out: &Path) -> Result<()> {
+/// to `out`, executable, once its SHA-256 matches SHA256SUMS; that SHA-256.
+pub(crate) fn fetch_bin(branch: &str, commit: &str, arch: &str, out: &Path) -> Result<String> {
     if !bin_branch_ok(branch) {
         return Err(gh_error(&format!("bad branch name {branch}")));
     }
@@ -523,7 +523,7 @@ fn fetch_bin(branch: &str, commit: &str, arch: &str, out: &Path) -> Result<()> {
         Err(e) => return Err(gh_error(&format!("{branch}: {e:#}"))),
     };
     println!("{h}  {} ({path} from {branch} at {head})", out.display());
-    Ok(())
+    Ok(h)
 }
 
 /// A side's binary branch, checked by setup: its commit and the SHA-256 of

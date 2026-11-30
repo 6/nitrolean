@@ -4,7 +4,8 @@
 //!
 //!   prepare          free disk space, add swap, set W (the work directory)
 //!   counter          probe the instruction counters and pick one
-//!   build-nitrolean  profile-guided, trained on the repository's exports
+//!   build-nitrolean  profile-guided, trained on the repository's exports,
+//!                    or taken from a binary branch (NITROLEAN_BIN)
 //!   build-gruszka    as the arena's checkers/gruszka.yaml
 //!   build-nano-lean  as the arena's checkers/nano-lean.yaml
 //!   export           the Mathlib export, or its rep25s slice
@@ -23,16 +24,17 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::bench::{Measure, chomp, measure, stdout_of, uname_m, warm};
-use crate::ci::{df, env, gh_append};
+use crate::ci::{df, env, gh_append, gh_error};
 use crate::util::{log, root, run, sha256_file};
 
 #[derive(clap::Subcommand)]
 pub enum Cmd {
-    /// Free disk space, add swap and set W.
+    /// Free disk space, add swap and set W; pin NITROLEAN_BIN's commit
+    /// (PROFILE).
     Prepare,
     /// Probe the counters and pick one (WANTED, SLICE, LINES_WANTED).
     Counter,
-    /// Build nitrolean (FLAGS).
+    /// Build nitrolean (FLAGS), or fetch it from NITROLEAN_BIN.
     BuildNitrolean,
     /// Build susz and gruszka (FLAGS, GRUSZKA_*, SUSZ_VERSION, INIT_SUSZ_*).
     BuildGruszka,
@@ -87,7 +89,48 @@ fn nitrolean() -> PathBuf {
     root().join("target/release/nitrolean")
 }
 
+/// The binary branch nitrolean is taken from (NITROLEAN_BIN), or "".
+fn bin_branch() -> String {
+    env("NITROLEAN_BIN").trim().to_string()
+}
+
+/// With a binary branch, fails if profile is asked for too, and pins the
+/// branch's commit now (NITROLEAN_BIN_COMMIT, for build-nitrolean).
+fn pin_bin_branch(branch: &str, profile: &str) -> Result<()> {
+    if profile == "true" {
+        return Err(gh_error(&format!(
+            "profile=true cannot be used with nitrolean_bin ({branch}): a stripped binary has no symbols to profile by"
+        )));
+    }
+    if !crate::ab_ci::bin_branch_ok(branch) {
+        return Err(gh_error(&format!("bad branch name {branch}")));
+    }
+    let out = crate::util::output(Command::new("git").args([
+        "ls-remote",
+        "origin",
+        &format!("refs/heads/{branch}"),
+    ]))?;
+    let commit =
+        ls_remote_commit(&out, branch).ok_or_else(|| gh_error(&format!("no branch {branch}")))?;
+    println!("nitrolean from {branch} at {commit}");
+    gh_append("GITHUB_ENV", &format!("NITROLEAN_BIN_COMMIT={commit}"))
+}
+
+/// The commit `git ls-remote` gives for `refs/heads/BRANCH`, if any.
+fn ls_remote_commit(out: &str, branch: &str) -> Option<String> {
+    let want = format!("refs/heads/{branch}");
+    out.lines().find_map(|l| {
+        let (c, r) = l.split_once('\t')?;
+        (r.trim() == want && c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| c.to_string())
+    })
+}
+
 fn prepare() -> Result<()> {
+    let branch = bin_branch();
+    if !branch.is_empty() {
+        pin_bin_branch(&branch, &env("PROFILE"))?;
+    }
     let w = PathBuf::from(env("HOME")).join("bench");
     gh_append("GITHUB_ENV", &format!("W={}", w.display()))?;
     crate::ci::free_disk(true)?;
@@ -160,8 +203,24 @@ fn counter() -> Result<()> {
 }
 
 /// Profile-guided, trained on the exports in the repository, as for the
-/// arena (bench/arena/nitrolean.yaml).
+/// arena (bench/arena/nitrolean.yaml). With NITROLEAN_BIN, the binary for
+/// this machine is fetched from that branch instead, at the commit prepare
+/// pinned (`ab_ci::fetch_bin`: fails if the branch has moved or the
+/// SHA-256 does not match SHA256SUMS); its SHA-256 goes to
+/// NITROLEAN_BIN_SHA256 for the summary.
 fn build_nitrolean() -> Result<()> {
+    let branch = bin_branch();
+    if !branch.is_empty() {
+        let commit = env("NITROLEAN_BIN_COMMIT");
+        if commit.is_empty() {
+            return Err(gh_error(&format!(
+                "nitrolean_bin {branch}: no pinned commit (prepare sets NITROLEAN_BIN_COMMIT)"
+            )));
+        }
+        let h = crate::ab_ci::fetch_bin(&branch, &commit, &env("RUNNER_ARCH"), &nitrolean())?;
+        gh_append("GITHUB_ENV", &format!("NITROLEAN_BIN_SHA256={h}"))?;
+        return run(Command::new(nitrolean()).arg("--version"));
+    }
     crate::pgo::main(crate::ci::parse_args(&[
         "--repo".into(),
         format!("--rustflags={}", env("FLAGS")),
@@ -553,15 +612,28 @@ fn summary() -> Result<()> {
     ));
     s.push_str(&fs::read_to_string(t.join("input.md")).unwrap_or_default());
     s.push('\n');
-    let head = chomp(&stdout_of(Command::new("git").args([
-        "rev-parse",
-        "--short",
-        "HEAD",
-    ])))
-    .to_string();
+    let branch = bin_branch();
+    let nl = if branch.is_empty() {
+        let head = chomp(&stdout_of(Command::new("git").args([
+            "rev-parse",
+            "--short",
+            "HEAD",
+        ])))
+        .to_string();
+        format!("nitrolean `{head}`")
+    } else {
+        let h = env("NITROLEAN_BIN_SHA256");
+        let arch = uname_m();
+        let m = [(arch.as_str(), h.as_str())];
+        crate::ab_ci::bin_desc(
+            "nitrolean from",
+            &branch,
+            if h.is_empty() { &[] } else { &m },
+        )
+    };
     let short = |v: &str| v.chars().take(12).collect::<String>();
     s.push_str(&format!(
-        "nitrolean `{head}`, nano-lean {} `{}`, gruszka `{}`, susz {};\n",
+        "{nl}, nano-lean {} `{}`, gruszka `{}`, susz {};\n",
         env("NANO_LEAN_TAG"),
         short(&env("NANO_LEAN_REV")),
         short(&env("GRUSZKA_REV")),
@@ -570,8 +642,13 @@ fn summary() -> Result<()> {
     let flags = env("FLAGS");
     let counter = env("COUNTER");
     s.push_str(&format!(
-        "rustc flags `{}` (nano-lean: its own script's), all PGO; instructions by `{counter}`.\n\n",
-        if flags.is_empty() { "(none)" } else { &flags }
+        "rustc flags `{}` (nano-lean: its own script's), {}; instructions by `{counter}`.\n\n",
+        if flags.is_empty() { "(none)" } else { &flags },
+        if branch.is_empty() {
+            "all PGO"
+        } else {
+            "gruszka and nano-lean PGO, nitrolean as built for its branch"
+        }
     ));
     let notes = env("COUNTER_NOTES");
     let notes_text = if notes.is_empty() {
@@ -633,6 +710,19 @@ fn summary() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ls_remote() {
+        let c = "ab".repeat(20);
+        let out = format!("{c}\trefs/heads/bins\n{c}\trefs/heads/bins-old\n");
+        assert_eq!(super::ls_remote_commit(&out, "bins"), Some(c));
+        assert_eq!(super::ls_remote_commit(&out, "bin"), None);
+        assert_eq!(super::ls_remote_commit("", "bins"), None);
+        assert_eq!(
+            super::ls_remote_commit("xyz\trefs/heads/bins\n", "bins"),
+            None
+        );
+    }
+
     #[test]
     fn hyperfine_table() {
         let j = r#"{"results":[{"command":"a","mean":1.23456,"stddev":0.01,"median":1.2,"min":1.0,"max":2.0,"times":[1,2,3]},

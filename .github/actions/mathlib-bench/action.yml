@@ -27,14 +27,21 @@ inputs:
   profile:
     description: Also profile nitrolean and gruszka with perf stat and perf record (true or false)
     default: "false"
+  nitrolean_bin:
+    description: A branch holding nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; nitrolean is taken from it instead of built
+    default: ""
 
 runs:
   using: composite
   steps:
     - uses: jdx/mise-action@v5
 
-    # Sets W, the work directory.
+    # Sets W, the work directory. With nitrolean_bin, fails if profile is
+    # true too, and pins the branch's commit (NITROLEAN_BIN_COMMIT).
     - name: Free disk space and add swap
+      env:
+        NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
+        PROFILE: ${{ inputs.profile }}
       shell: bash
       run: cargo xtask mathlib-ci prepare
 
@@ -56,11 +63,15 @@ runs:
     # Profile-guided, trained on the exports in the repository, as for the
     # arena (bench/arena/nitrolean.yaml).
     # With profile, with line tables (no change to the code), for the
-    # profile by source line.
+    # profile by source line. With nitrolean_bin, not built: this
+    # architecture's binary is fetched from the branch at the pinned commit
+    # and checked against its SHA256SUMS (`cargo xtask ab-ci fetch-bin`'s
+    # code); fails if the branch has moved.
     - name: Build nitrolean
       shell: bash
       env:
         CARGO_PROFILE_RELEASE_DEBUG: ${{ inputs.profile == 'true' && 'line-tables-only' || '0' }}
+        NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
       run: cargo xtask mathlib-ci build-nitrolean
 
     # As the arena's checkers/gruszka.yaml: susz from crates.io, gruszka
@@ -134,6 +145,7 @@ runs:
       run: cargo xtask mathlib-ci summary
       env:
         RUNNER_LABEL: ${{ inputs.label }}
+        NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
 
     - name: Upload the results
       if: always()
