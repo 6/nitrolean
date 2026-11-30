@@ -275,16 +275,28 @@ pub fn summary(a: Args) -> Result<()> {
         short(s(&build, "base_sha"))
     );
     let flags = s(&build, "candidate_flags");
-    w!(
-        "- B (candidate): `{}` = `{}`{}",
-        s(&build, "candidate_ref"),
-        short(s(&build, "candidate_sha")),
-        if flags.is_empty() {
-            String::new()
-        } else {
-            format!(", flags `{flags}`")
-        }
-    );
+    let flags = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(", flags `{flags}`")
+    };
+    let cand_bin = s(&build, "candidate_bin");
+    if cand_bin.is_empty() {
+        w!(
+            "- B (candidate): `{}` = `{}`{flags}",
+            s(&build, "candidate_ref"),
+            short(s(&build, "candidate_sha"))
+        );
+    } else {
+        w!(
+            "- B (candidate): {cand_bin}, at `{}`{flags}",
+            short(s(&build, "candidate_sha"))
+        );
+    }
+    let skipped = s(&build, "skipped");
+    if !skipped.is_empty() {
+        w!("- skipped: {skipped}");
+    }
     if let Some(Value::Object(bins)) = build.get("binaries") {
         for (k, v) in bins {
             w!("- binary {k}: SHA-256 `{}`", v.as_str().unwrap_or(""));

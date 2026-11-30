@@ -1,7 +1,8 @@
 name: A/B benchmark measure
 description: >-
   On one machine: restores the Mathlib export from the cache, takes the
-  slices, downloads both builds and runs the quadruples (cargo xtask bench
+  slices, downloads both builds (or A's build and the candidate's binary)
+  and runs the quadruples (cargo xtask bench
   ab-run); see .github/workflows/ab-bench.yml.
 
 inputs:
@@ -25,6 +26,12 @@ inputs:
     default: ""
   rep25s_key:
     description: Cache key of the rep25s slice, empty if not needed
+    default: ""
+  candidate_bin:
+    description: A branch holding the candidate's nitrolean binaries and SHA256SUMS, empty to use the built B
+    default: ""
+  candidate_bin_sha:
+    description: The commit setup found that branch at
     default: ""
 
 runs:
@@ -67,6 +74,16 @@ runs:
       with:
         pattern: nitrolean-${{ runner.arch }}-*
         path: ${{ runner.temp }}/bins
+
+    # candidate_bin: this architecture's binary from the branch, at
+    # the commit setup checked, if its SHA-256 matches SHA256SUMS.
+    - name: Fetch the candidate binary
+      if: ${{ inputs.candidate_bin != '' }}
+      shell: bash
+      env:
+        BIN_BRANCH: ${{ inputs.candidate_bin }}
+        BIN_SHA: ${{ inputs.candidate_bin_sha }}
+      run: cargo xtask ab-ci fetch-bin --branch "$BIN_BRANCH" --commit "$BIN_SHA" --arch "$RUNNER_ARCH" --out "$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-B/nitrolean"
 
     # Odd jobs run A/B/B/A, even jobs B/A/A/B, so that about half the
     # machines of each architecture, slice and thread count use each order.
