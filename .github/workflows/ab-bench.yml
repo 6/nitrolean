@@ -56,13 +56,12 @@ name: A/B benchmark
 #
 # Binaries from a branch (`baseline_bin` instead of `base`, `candidate_bin`
 # instead of `candidate`): the name of a branch of this repository (any
-# name) that holds binaries, not source, at its root, with a `SHA256SUMS`
-# (sha256sum's format) listing them. Naming rule:
-# - a branch named by one side only holds `nitrolean-<arch>`;
-# - a branch named by both baseline_bin and candidate_bin holds
-#   `nitrolean-<arch>-A` (the baseline) and `nitrolean-<arch>-B` (the
-#   candidate);
-# where <arch> is x86_64 or aarch64. Only the architectures asked for (`arch`)
+# name) that holds binaries, not source: `bin/<arch>`, where <arch> is
+# x86_64 or aarch64 (`nitrolean-<arch>` at the root is read too when there
+# is no `bin/<arch>`), and at the root a `SHA256SUMS` (sha256sum's format)
+# naming them by those paths (e.g. "<sha256>  bin/aarch64"). Each side
+# reads its own branch's binaries; if both inputs name one branch, both
+# sides run the same binaries. Only the architectures asked for (`arch`)
 # are needed: an aarch64-only branch works with arch arm, and setup fails,
 # naming the missing file, if another is asked for. setup pins each branch's
 # commit and checks the files needed against SHA256SUMS; each measuring job
@@ -100,13 +99,13 @@ on:
         description: Base ref (A), a branch, tag or commit (e.g. main, main~5); not used with baseline_bin
         default: main
       baseline_bin:
-        description: "baseline_bin: a branch holding the baseline's nitrolean binaries and SHA256SUMS; A is taken from it instead of built"
+        description: "baseline_bin: a branch holding the baseline's nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; A is taken from it instead of built"
         default: ""
       candidate:
         description: Candidate ref (B); leave empty with candidate_bin
         default: ""
       candidate_bin:
-        description: "candidate_bin: a branch holding the candidate's nitrolean binaries (nitrolean-x86_64, nitrolean-aarch64) and SHA256SUMS; B is taken from it instead of built"
+        description: "candidate_bin: a branch holding the candidate's nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; B is taken from it instead of built"
         default: ""
       slice:
         description: "Slices, space-separated: full (decides), rep25s, head10, head25, head50 (screening)"
@@ -183,10 +182,8 @@ jobs:
       # Whether each architecture is built and measured.
       run_x86: ${{ steps.s.outputs.run_x86 }}
       run_arm: ${{ steps.s.outputs.run_arm }}
-      # The baseline_bin and candidate_bin branches (empty if none), their
-      # binaries' SHA-256 (empty for an architecture not run), and whether
-      # both name the same branch.
-      bin_shared: ${{ steps.s.outputs.bin_shared }}
+      # The baseline_bin and candidate_bin branches (empty if none) and
+      # their binaries' SHA-256 (empty for an architecture not run).
       baseline_bin: ${{ steps.s.outputs.baseline_bin }}
       baseline_bin_x86: ${{ steps.s.outputs.baseline_bin_x86 }}
       baseline_bin_arm: ${{ steps.s.outputs.baseline_bin_arm }}
@@ -339,7 +336,6 @@ jobs:
           candidate_flags: ${{ inputs.candidate_flags }}
           full_key: ${{ needs.setup.outputs.full_key }}
           rep25s_key: ${{ needs.setup.outputs.rep25s_key }}
-          bin_shared: ${{ needs.setup.outputs.bin_shared }}
           baseline_bin: ${{ needs.setup.outputs.baseline_bin }}
           baseline_bin_sha: ${{ needs.setup.outputs.base_sha }}
           candidate_bin: ${{ needs.setup.outputs.candidate_bin }}
@@ -369,7 +365,6 @@ jobs:
           candidate_flags: ${{ inputs.candidate_flags }}
           full_key: ${{ needs.setup.outputs.full_key }}
           rep25s_key: ${{ needs.setup.outputs.rep25s_key }}
-          bin_shared: ${{ needs.setup.outputs.bin_shared }}
           baseline_bin: ${{ needs.setup.outputs.baseline_bin }}
           baseline_bin_sha: ${{ needs.setup.outputs.base_sha }}
           candidate_bin: ${{ needs.setup.outputs.candidate_bin }}

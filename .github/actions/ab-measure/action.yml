@@ -27,9 +27,6 @@ inputs:
   rep25s_key:
     description: Cache key of the rep25s slice, empty if not needed
     default: ""
-  bin_shared:
-    description: Whether baseline_bin and candidate_bin name the same branch (its files are then nitrolean-<arch>-A and -B)
-    default: "false"
   baseline_bin:
     description: A branch holding the baseline's nitrolean binaries and SHA256SUMS, empty to use the built A
     default: ""
@@ -94,8 +91,7 @@ runs:
       env:
         BIN_BRANCH: ${{ inputs.baseline_bin }}
         BIN_SHA: ${{ inputs.baseline_bin_sha }}
-        BIN_SHARED: ${{ inputs.bin_shared }}
-      run: cargo xtask ab-ci fetch-bin --branch "$BIN_BRANCH" --commit "$BIN_SHA" --arch "$RUNNER_ARCH" --side A --shared "$BIN_SHARED" --out "$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-A/nitrolean"
+      run: cargo xtask ab-ci fetch-bin --branch "$BIN_BRANCH" --commit "$BIN_SHA" --arch "$RUNNER_ARCH" --out "$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-A/nitrolean"
 
     - name: Fetch the candidate binary
       if: ${{ inputs.candidate_bin != '' }}
@@ -103,8 +99,7 @@ runs:
       env:
         BIN_BRANCH: ${{ inputs.candidate_bin }}
         BIN_SHA: ${{ inputs.candidate_bin_sha }}
-        BIN_SHARED: ${{ inputs.bin_shared }}
-      run: cargo xtask ab-ci fetch-bin --branch "$BIN_BRANCH" --commit "$BIN_SHA" --arch "$RUNNER_ARCH" --side B --shared "$BIN_SHARED" --out "$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-B/nitrolean"
+      run: cargo xtask ab-ci fetch-bin --branch "$BIN_BRANCH" --commit "$BIN_SHA" --arch "$RUNNER_ARCH" --out "$RUNNER_TEMP/bins/nitrolean-$RUNNER_ARCH-B/nitrolean"
 
     # Odd jobs run A/B/B/A, even jobs B/A/A/B, so that about half the
     # machines of each architecture, slice and thread count use each order.

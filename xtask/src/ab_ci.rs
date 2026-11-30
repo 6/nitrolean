@@ -43,8 +43,8 @@ pub enum Cmd {
         #[arg(long, env = "BOLT", default_value = "false")]
         bolt: String,
     },
-    /// Fetch one side's binary from a branch of this repository (at its
-    /// root, named as `bin_file` says, checked against its SHA256SUMS).
+    /// Fetch a binary from a branch of this repository (`bin/<arch>`, or
+    /// `nitrolean-<arch>`, checked against the branch's SHA256SUMS).
     FetchBin {
         /// The branch.
         #[arg(long)]
@@ -55,13 +55,6 @@ pub enum Cmd {
         /// x86_64 or aarch64 (or the runner's X64 or ARM64).
         #[arg(long)]
         arch: String,
-        /// The side the binary is for: A (baseline) or B (candidate).
-        #[arg(long, default_value = "B")]
-        side: String,
-        /// Whether both sides take their binaries from this branch (true or
-        /// false): then the files are nitrolean-<arch>-A and -B.
-        #[arg(long, default_value = "false")]
-        shared: String,
         /// Where to write the binary (made executable).
         #[arg(long)]
         out: PathBuf,
@@ -86,10 +79,8 @@ pub fn main(cmd: Cmd) -> Result<()> {
             branch,
             commit,
             arch,
-            side,
-            shared,
             out,
-        } => fetch_bin(&branch, &commit, &arch, &side, shared == "true", &out),
+        } => fetch_bin(&branch, &commit, &arch, &out),
         Cmd::Probe => probe(),
         Cmd::Slices => slices(),
         Cmd::Quadruples => quadruples(),
@@ -145,7 +136,6 @@ fn setup() -> Result<()> {
     let base_bin = squash(&env("BASELINE_BIN"));
     let cand_bin = squash(&env("CANDIDATE_BIN"));
     let cand_ref = squash(&env("CANDIDATE"));
-    let shared = !base_bin.is_empty() && base_bin == cand_bin;
     let empty = || BinSide {
         commit: String::new(),
         x86: String::new(),
@@ -155,7 +145,7 @@ fn setup() -> Result<()> {
     let a_bin = if base_bin.is_empty() {
         empty()
     } else {
-        bin_side(&base_bin, "A", shared, &arches)?
+        bin_side(&base_bin, "A", &arches)?
     };
     let base = if base_bin.is_empty() {
         resolve(&env("BASE"))?
@@ -179,7 +169,7 @@ fn setup() -> Result<()> {
                 "candidate_bolt, candidate_x86_cpu and candidate_arm_cpu build B: they do not apply with candidate_bin",
             ));
         }
-        bin_side(&cand_bin, "B", shared, &arches)?
+        bin_side(&cand_bin, "B", &arches)?
     };
     let cand = if cand_bin.is_empty() {
         resolve(&cand_ref)?
@@ -246,7 +236,7 @@ fn setup() -> Result<()> {
     let n: u64 = jobs.parse()?;
     let list: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
     let out = format!(
-        "same={same}\nsides={sides}\nbuild={build}\nrun_x86={run_x86}\nrun_arm={run_arm}\nbin_shared={shared}\nbaseline_bin={base_bin}\nbaseline_bin_x86={}\nbaseline_bin_arm={}\ncandidate_bin={cand_bin}\ncandidate_bin_x86={}\ncandidate_bin_arm={}\ncandidate_x86_cpu={cx86}\ncandidate_arm_cpu={carm}\nbase_sha={base}\ncandidate_sha={cand}\njobs=[{}]\nslices={slices}\nthreads={threads}\nreps={reps}\nfull_key={full_key}\nrep25s_key={rep25s_key}\n",
+        "same={same}\nsides={sides}\nbuild={build}\nrun_x86={run_x86}\nrun_arm={run_arm}\nbaseline_bin={base_bin}\nbaseline_bin_x86={}\nbaseline_bin_arm={}\ncandidate_bin={cand_bin}\ncandidate_bin_x86={}\ncandidate_bin_arm={}\ncandidate_x86_cpu={cx86}\ncandidate_arm_cpu={carm}\nbase_sha={base}\ncandidate_sha={cand}\njobs=[{}]\nslices={slices}\nthreads={threads}\nreps={reps}\nfull_key={full_key}\nrep25s_key={rep25s_key}\n",
         a_bin.x86,
         a_bin.arm,
         b_bin.x86,
@@ -394,7 +384,11 @@ pub fn parse_sums(text: &str) -> Result<Vec<(String, String)>> {
             .or_else(|| rest.strip_prefix(" *"))
             .ok_or_else(bad)?;
         let name = name.strip_prefix("./").unwrap_or(name);
-        if name.is_empty() || name.contains('/') {
+        // A relative path inside the branch (e.g. bin/aarch64).
+        if name
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        {
             return Err(bad());
         }
         if v.iter().any(|(n, _)| n == name) {
@@ -462,16 +456,10 @@ fn git_blob(spec: &str) -> Result<Option<Vec<u8>>> {
     Ok(o.status.success().then_some(o.stdout))
 }
 
-/// The file holding side `side`'s (A or B) binary for `arch` on a binary
-/// branch: `nitrolean-<arch>` when only that side takes its binary from the
-/// branch, `nitrolean-<arch>-<side>` when both baseline_bin and
-/// candidate_bin name it.
-pub fn bin_file(arch: &str, side: &str, shared: bool) -> String {
-    if shared {
-        format!("nitrolean-{arch}-{side}")
-    } else {
-        format!("nitrolean-{arch}")
-    }
+/// Where a binary branch may hold its binary for `arch`, in the order
+/// looked at: `bin/<arch>`, then `nitrolean-<arch>` at the root.
+pub fn bin_paths(arch: &str) -> [String; 2] {
+    [format!("bin/{arch}"), format!("nitrolean-{arch}")]
 }
 
 /// The SHA256SUMS of a binary branch at `commit`.
@@ -482,39 +470,29 @@ fn branch_sums(branch: &str, commit: &str) -> Result<Vec<(String, String)>> {
         .with_context(|| branch.to_string())
 }
 
-/// Checks the files `names` of the binary branch at `commit` against its
-/// SHA256SUMS; their SHA-256, in order. Fails if SHA256SUMS is missing or
-/// malformed, or if a file is missing, not listed or has another hash.
-/// Other files on the branch are not looked at.
-fn branch_bins(branch: &str, commit: &str, names: &[String]) -> Result<Vec<String>> {
+/// The binary for `arch` on the binary branch at `commit` (the first of
+/// `bin_paths` it has), checked against its SHA256SUMS: its path, contents
+/// and SHA-256. Fails if SHA256SUMS is missing or malformed, or if the
+/// binary is missing, not listed or has another hash. Other files on the
+/// branch are not looked at.
+fn branch_bin(branch: &str, commit: &str, arch: &str) -> Result<(String, Vec<u8>, String)> {
     let sums = branch_sums(branch, commit)?;
-    let mut v = Vec::new();
-    for name in names {
-        let data = git_blob(&format!("{commit}:{name}"))?
-            .with_context(|| format!("{branch} has no {name} at its root"))?;
-        let h = check_sum(&sums, name, &data).with_context(|| branch.to_string())?;
-        println!("{h}  {name} ({branch} at {commit})");
-        v.push(h);
+    let paths = bin_paths(arch);
+    for path in &paths {
+        if let Some(data) = git_blob(&format!("{commit}:{path}"))? {
+            let h = check_sum(&sums, path, &data).with_context(|| branch.to_string())?;
+            return Ok((path.clone(), data, h));
+        }
     }
-    Ok(v)
+    bail!("{branch} has neither {} nor {}", paths[0], paths[1])
 }
 
 /// Fetches `branch` (one commit deep) from origin, checks that it is still
-/// at `commit` when given, and writes side `side`'s binary for `arch`
-/// (`bin_file`) to `out` once its SHA-256 matches SHA256SUMS.
-fn fetch_bin(
-    branch: &str,
-    commit: &str,
-    arch: &str,
-    side: &str,
-    shared: bool,
-    out: &Path,
-) -> Result<()> {
+/// at `commit` when given, and writes its binary for `arch` (`branch_bin`)
+/// to `out`, executable, once its SHA-256 matches SHA256SUMS.
+fn fetch_bin(branch: &str, commit: &str, arch: &str, out: &Path) -> Result<()> {
     if !bin_branch_ok(branch) {
         return Err(gh_error(&format!("bad branch name {branch}")));
-    }
-    if side != "A" && side != "B" {
-        return Err(gh_error(&format!("side {side}: A or B")));
     }
     let arch = bin_arch(arch)?;
     run(git(Path::new(".")).args([
@@ -535,18 +513,16 @@ fn fetch_bin(
             "{branch} is at {head}, not at {commit} as when the run started"
         )));
     }
-    let name = bin_file(arch, side, shared);
-    let sums = match branch_sums(branch, head) {
-        Ok(s) => s,
+    let (path, data, _) = match branch_bin(branch, head, arch) {
+        Ok(b) => b,
         Err(e) => return Err(gh_error(&format!("{e:#}"))),
     };
-    let data = git_blob(&format!("{head}:{name}"))?
-        .ok_or_else(|| gh_error(&format!("{branch} has no {name} at its root")))?;
-    let h = match write_checked_bin(&sums, &name, &data, out) {
+    let sums = branch_sums(branch, head)?;
+    let h = match write_checked_bin(&sums, &path, &data, out) {
         Ok(h) => h,
         Err(e) => return Err(gh_error(&format!("{branch}: {e:#}"))),
     };
-    println!("{h}  {} ({name} from {branch} at {head})", out.display());
+    println!("{h}  {} ({path} from {branch} at {head})", out.display());
     Ok(())
 }
 
@@ -560,7 +536,7 @@ struct BinSide {
 
 /// Resolves the binary branch of side `side` and checks the files of the
 /// architectures run (`arches`, of x86_64 and aarch64).
-fn bin_side(branch: &str, side: &str, shared: bool, arches: &[&str]) -> Result<BinSide> {
+fn bin_side(branch: &str, side: &str, arches: &[&str]) -> Result<BinSide> {
     if !bin_branch_ok(branch) {
         return Err(gh_error(&format!("bad branch name {branch}")));
     }
@@ -571,20 +547,20 @@ fn bin_side(branch: &str, side: &str, shared: bool, arches: &[&str]) -> Result<B
         &format!("refs/remotes/origin/{branch}^{{commit}}"),
     ])
     .ok_or_else(|| gh_error(&format!("no branch {branch}")))?;
-    let names: Vec<String> = arches.iter().map(|a| bin_file(a, side, shared)).collect();
-    let hashes = match branch_bins(branch, &commit, &names) {
-        Ok(h) => h,
-        Err(e) => {
-            let why = if shared {
-                " (baseline_bin and candidate_bin both name it, so its files are nitrolean-<arch>-A and nitrolean-<arch>-B)"
-            } else {
-                ""
-            };
-            let msg = format!("side {side}: {e:#}{why}");
-            gh_append("GITHUB_STEP_SUMMARY", &format!("{msg}\n"))?;
-            return Err(gh_error(&msg));
+    let mut hashes = Vec::new();
+    for a in arches {
+        match branch_bin(branch, &commit, a) {
+            Ok((path, _, h)) => {
+                println!("{h}  {path} ({branch} at {commit})");
+                hashes.push(h);
+            }
+            Err(e) => {
+                let msg = format!("side {side}: {e:#}");
+                gh_append("GITHUB_STEP_SUMMARY", &format!("{msg}\n"))?;
+                return Err(gh_error(&msg));
+            }
         }
-    };
+    }
     let mut b = BinSide {
         commit,
         x86: String::new(),
@@ -1055,7 +1031,7 @@ mod tests {
             &format!("{ha}\tnitrolean-x86_64\n"),
             &format!("{}g  nitrolean-x86_64\n", &ha[..63]),
             &format!("{ha}  \n"),
-            &format!("{ha}  dir/nitrolean-x86_64\n"),
+            &format!("{ha}  ../nitrolean-x86_64\n"),
             &format!("{ha}  nitrolean-x86_64\n{hb}  nitrolean-x86_64\n"),
         ] {
             assert!(parse_sums(bad).is_err(), "{bad:?}");
@@ -1126,10 +1102,21 @@ mod tests {
 
     #[test]
     fn bin_files() {
-        assert_eq!(bin_file("x86_64", "B", false), "nitrolean-x86_64");
-        assert_eq!(bin_file("aarch64", "A", false), "nitrolean-aarch64");
-        assert_eq!(bin_file("aarch64", "A", true), "nitrolean-aarch64-A");
-        assert_eq!(bin_file("x86_64", "B", true), "nitrolean-x86_64-B");
+        assert_eq!(bin_paths("aarch64"), ["bin/aarch64", "nitrolean-aarch64"]);
+        let (ha, hb) = hashes();
+        let s = parse_sums(&format!("{ha}  bin/aarch64\n{hb}  ./bin/x86_64\n")).unwrap();
+        assert_eq!(check_sum(&s, "bin/aarch64", b"a").unwrap(), ha);
+        assert_eq!(check_sum(&s, "bin/x86_64", b"b").unwrap(), hb);
+        assert!(check_sum(&s, "bin/x86_64", b"a").is_err());
+        for bad in [
+            "/bin/x86_64",
+            "bin//x86_64",
+            "bin/",
+            "../x86_64",
+            "bin/./x86_64",
+        ] {
+            assert!(parse_sums(&format!("{ha}  {bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]
