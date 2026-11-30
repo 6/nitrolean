@@ -133,7 +133,7 @@ The checkers compared here run as (from their YAML at the pinned commit):
 | checker | version | `run` |
 |---|---|---|
 | `official` (Lean's kernel) | Lean v4.35.0 | `leanchecker --from-export "$IN"` |
-| `gruszka` | 0.2.0, `39d03331823f084a39323998fb1ee73de374182e` | `scripts/arena-run "$IN" 4` (built with PGO; 4 threads) |
+| `gruszka` | 0.2.6, `340e1654b2c77e1a788bc29f57bffdef67543d8f` | `scripts/arena-run "$IN" 4` (built with PGO; 4 threads) |
 | `nano-lean` | v0.4.2, `5cd4a25de7cdd8a5fadde3fec53e41a6a8693138` | `target/release/nl-fast -q -j 4 "$IN"` (built with PGO; 4 threads) |
 
 nitrolean is not an arena checker; called as one, it is
