@@ -30,6 +30,12 @@ inputs:
   nitrolean_bin:
     description: A branch holding nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; nitrolean is taken from it instead of built
     default: ""
+  gruszka_tag:
+    description: A gruszka release tag to build instead of GRUSZKA_TAG; empty for GRUSZKA_TAG
+    default: ""
+  nano_lean_tag:
+    description: A nano-lean release tag to build instead of NANO_LEAN_TAG; empty for NANO_LEAN_TAG
+    default: ""
 
 runs:
   using: composite
@@ -37,10 +43,14 @@ runs:
     - uses: jdx/mise-action@v5
 
     # Sets W, the work directory. With nitrolean_bin, fails if profile is
-    # true too, and pins the branch's commit (NITROLEAN_BIN_COMMIT).
+    # true too, and pins the branch's commit (NITROLEAN_BIN_COMMIT). With
+    # gruszka_tag, pins that tag's commit and its susz (GRUSZKA_PIN_*);
+    # with nano_lean_tag, that tag's commit (NANO_LEAN_PIN_*).
     - name: Free disk space and add swap
       env:
         NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
+        GRUSZKA_WANTED: ${{ inputs.gruszka_tag }}
+        NANO_LEAN_WANTED: ${{ inputs.nano_lean_tag }}
         PROFILE: ${{ inputs.profile }}
       shell: bash
       run: cargo xtask mathlib-ci prepare
@@ -75,14 +85,16 @@ runs:
       run: cargo xtask mathlib-ci build-nitrolean
 
     # As the arena's checkers/gruszka.yaml: susz from crates.io, gruszka
-    # built with its own PGO script, trained on Init.
+    # built with its own PGO script, trained on Init. At GRUSZKA_TAG, or
+    # the release prepare pinned.
     - name: Build gruszka
       shell: bash
       run: cargo xtask mathlib-ci build-gruszka
 
     # As the arena's checkers/nano-lean.yaml: its own PGO script
     # (scripts/pgo.sh, trained on Init, with -C target-cpu=native), with
-    # the Rust toolchain its rust-toolchain.toml names.
+    # the Rust toolchain its rust-toolchain.toml names. At NANO_LEAN_TAG,
+    # or the release prepare pinned.
     - name: Build nano-lean
       shell: bash
       run: cargo xtask mathlib-ci build-nano-lean
