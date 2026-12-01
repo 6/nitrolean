@@ -1,7 +1,8 @@
 name: Mathlib benchmark
 description: >-
-  Builds nitrolean, nano-lean and gruszka, fetches Mathlib v4.36.0 (or its
-  rep25s slice) and measures the three checkers on it; see
+  Builds nitrolean, nano-lean, gruszka and lean4lean, installs Lean's
+  leanchecker, fetches Mathlib
+  v4.36.0 (or its rep25s slice) and measures the checkers on it; see
   .github/workflows/mathlib-bench.yml. Each step is one `cargo xtask
   mathlib-ci` command (xtask/src/mathlib_ci.rs).
 
@@ -36,6 +37,15 @@ inputs:
   nano_lean_tag:
     description: A nano-lean release tag to build instead of NANO_LEAN_TAG; empty for NANO_LEAN_TAG
     default: ""
+  extra_checkers:
+    description: Further checkers to run (comma-separated names, all or none); empty for none on all of Mathlib, all on a slice
+    default: ""
+  lean4lean_ref:
+    description: A lean4lean branch, tag or commit to build instead of LEAN4LEAN_REV; empty for LEAN4LEAN_REV
+    default: ""
+  leanchecker_toolchain:
+    description: A Lean toolchain whose leanchecker runs instead of LEANCHECKER_TOOLCHAIN's; empty for LEANCHECKER_TOOLCHAIN
+    default: ""
 
 runs:
   using: composite
@@ -45,12 +55,18 @@ runs:
     # Sets W, the work directory. With nitrolean_bin, fails if profile is
     # true too, and pins the branch's commit (NITROLEAN_BIN_COMMIT). With
     # gruszka_tag, pins that tag's commit and its susz (GRUSZKA_PIN_*);
-    # with nano_lean_tag, that tag's commit (NANO_LEAN_PIN_*).
+    # with nano_lean_tag, that tag's commit (NANO_LEAN_PIN_*); with
+    # lean4lean_ref, that ref's commit (LEAN4LEAN_PIN_*). Picks the further
+    # checkers that run (CHECKERS_ON) from extra_checkers.
     - name: Free disk space and add swap
       env:
         NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
         GRUSZKA_WANTED: ${{ inputs.gruszka_tag }}
         NANO_LEAN_WANTED: ${{ inputs.nano_lean_tag }}
+        LEAN4LEAN_WANTED: ${{ inputs.lean4lean_ref }}
+        EXTRA_CHECKERS: ${{ inputs.extra_checkers }}
+        SLICE: ${{ inputs.slice }}
+        LINES_WANTED: ${{ inputs.lines }}
         PROFILE: ${{ inputs.profile }}
       shell: bash
       run: cargo xtask mathlib-ci prepare
@@ -103,6 +119,22 @@ runs:
       shell: bash
       run: cargo xtask install-elan --toolchain "$LEAN_TOOLCHAIN"
 
+    # As the arena's checkers/lean4lean.yaml: `lake build lean4lean`, with
+    # the toolchain its lean-toolchain names. At LEAN4LEAN_REV, or the
+    # commit prepare pinned. Nothing if lean4lean does not run.
+    - name: Build lean4lean
+      shell: bash
+      run: cargo xtask mathlib-ci build-lean4lean
+
+    # As the arena's checkers/official.yaml: the toolchain's leanchecker
+    # (`leanchecker --from-export`). Sets LEANCHECKER. Nothing if
+    # leanchecker does not run.
+    - name: Install leanchecker
+      shell: bash
+      env:
+        LEANCHECKER_WANTED: ${{ inputs.leanchecker_toolchain }}
+      run: cargo xtask mathlib-ci install-leanchecker
+
     # Checked against the export's SHA-256; Mathlib's checkout and build
     # cache are removed afterwards for disk space.
     - name: Fetch the Mathlib export
@@ -129,6 +161,8 @@ runs:
     - name: Run
       env:
         ROUNDS: ${{ inputs.rounds }}
+        SLICE: ${{ inputs.slice }}
+        LINES_WANTED: ${{ inputs.lines }}
       shell: bash
       run: cargo xtask mathlib-ci rounds
 
@@ -146,6 +180,8 @@ runs:
       if: ${{ inputs.hyperfine_runs != '0' }}
       env:
         RUNS: ${{ inputs.hyperfine_runs }}
+        SLICE: ${{ inputs.slice }}
+        LINES_WANTED: ${{ inputs.lines }}
       shell: bash
       run: cargo xtask mathlib-ci hyperfine
 
@@ -158,6 +194,9 @@ runs:
       env:
         RUNNER_LABEL: ${{ inputs.label }}
         NITROLEAN_BIN: ${{ inputs.nitrolean_bin }}
+        LEANCHECKER_WANTED: ${{ inputs.leanchecker_toolchain }}
+        SLICE: ${{ inputs.slice }}
+        LINES_WANTED: ${{ inputs.lines }}
 
     - name: Upload the results
       if: always()
