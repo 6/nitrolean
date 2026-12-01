@@ -30,7 +30,7 @@ use crate::util::{log, root, run, sha256_file};
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Free disk space, add swap and set W; pin NITROLEAN_BIN's commit
-    /// (PROFILE) and GRUSZKA_WANTED's.
+    /// (PROFILE), GRUSZKA_WANTED's and NANO_LEAN_WANTED's.
     Prepare,
     /// Probe the counters and pick one (WANTED, SLICE, LINES_WANTED).
     Counter,
@@ -39,7 +39,7 @@ pub enum Cmd {
     /// Build susz and gruszka (FLAGS, GRUSZKA_*, SUSZ_VERSION, INIT_SUSZ_*,
     /// or the release prepare pinned).
     BuildGruszka,
-    /// Build nano-lean (NANO_LEAN_*).
+    /// Build nano-lean (NANO_LEAN_*, or the release prepare pinned).
     BuildNanoLean,
     /// Fetch the Mathlib export or build the rep25s slice (SLICE).
     Export,
@@ -157,10 +157,9 @@ fn gruszka() -> Gruszka {
     }
 }
 
-/// With a gruszka tag asked for (GRUSZKA_WANTED), resolves it now to its
-/// commit at GRUSZKA_URL and pins it with its susz version
-/// (GRUSZKA_PIN_*, for build-gruszka and the summary).
-fn pin_gruszka(tag: &str) -> Result<()> {
+/// Resolves a release tag of the checker NAME at URL to its commit now,
+/// or fails if the tag is malformed or not there.
+fn resolve_tag(name: &str, url: &str, tag: &str) -> Result<String> {
     let ok = !tag.starts_with('-')
         && Command::new("git")
             .args(["check-ref-format", &format!("refs/tags/{tag}")])
@@ -169,17 +168,52 @@ fn pin_gruszka(tag: &str) -> Result<()> {
             .status()
             .is_ok_and(|s| s.success());
     if !ok {
-        return Err(gh_error(&format!("bad gruszka tag {tag}")));
+        return Err(gh_error(&format!("bad {name} tag {tag}")));
     }
-    let url = env("GRUSZKA_URL");
     let out = crate::util::output(Command::new("git").args([
         "ls-remote",
-        &url,
+        url,
         &format!("refs/tags/{tag}"),
         &format!("refs/tags/{tag}^{{}}"),
     ]))?;
-    let rev = ls_remote_tag_commit(&out, tag)
-        .ok_or_else(|| gh_error(&format!("no tag {tag} at {url}")))?;
+    ls_remote_tag_commit(&out, tag)
+        .ok_or_else(|| gh_error(&format!("no {name} tag {tag} at {url}")))
+}
+
+/// The nano-lean build: tag and commit. The workflow's NANO_LEAN_TAG and
+/// NANO_LEAN_REV, unless prepare pinned another release (NANO_LEAN_PIN_TAG,
+/// NANO_LEAN_PIN_REV).
+struct NanoLean {
+    tag: String,
+    rev: String,
+}
+
+fn nano_lean() -> NanoLean {
+    let pick = |pin: &str, dflt: &str| {
+        let v = env(pin);
+        if v.is_empty() { env(dflt) } else { v }
+    };
+    NanoLean {
+        tag: pick("NANO_LEAN_PIN_TAG", "NANO_LEAN_TAG"),
+        rev: pick("NANO_LEAN_PIN_REV", "NANO_LEAN_REV"),
+    }
+}
+
+/// With a nano-lean tag asked for (NANO_LEAN_WANTED), resolves it now to
+/// its commit at NANO_LEAN_URL and pins it (NANO_LEAN_PIN_*, for
+/// build-nano-lean and the summary).
+fn pin_nano_lean(tag: &str) -> Result<()> {
+    let rev = resolve_tag("nano-lean", &env("NANO_LEAN_URL"), tag)?;
+    println!("nano-lean {tag} at {rev}");
+    gh_append("GITHUB_ENV", &format!("NANO_LEAN_PIN_TAG={tag}"))?;
+    gh_append("GITHUB_ENV", &format!("NANO_LEAN_PIN_REV={rev}"))
+}
+
+/// With a gruszka tag asked for (GRUSZKA_WANTED), resolves it now to its
+/// commit at GRUSZKA_URL and pins it with its susz version
+/// (GRUSZKA_PIN_*, for build-gruszka and the summary).
+fn pin_gruszka(tag: &str) -> Result<()> {
+    let rev = resolve_tag("gruszka", &env("GRUSZKA_URL"), tag)?;
     let susz = match GRUSZKA_SUSZ.iter().find(|(t, _, _)| *t == tag) {
         Some((_, v, arena)) => {
             println!("susz {v}, as the arena's checkers/gruszka.yaml at {arena}");
@@ -221,6 +255,10 @@ fn prepare() -> Result<()> {
     let tag = env("GRUSZKA_WANTED").trim().to_string();
     if !tag.is_empty() {
         pin_gruszka(&tag)?;
+    }
+    let tag = env("NANO_LEAN_WANTED").trim().to_string();
+    if !tag.is_empty() {
+        pin_nano_lean(&tag)?;
     }
     let w = PathBuf::from(env("HOME")).join("bench");
     gh_append("GITHUB_ENV", &format!("W={}", w.display()))?;
@@ -401,12 +439,17 @@ fn build_gruszka() -> Result<()> {
 fn build_nano_lean() -> Result<()> {
     let menv = mise_env()?;
     let n = w().join("nano-lean");
-    clone_at(
-        &env("NANO_LEAN_URL"),
-        &env("NANO_LEAN_TAG"),
-        &env("NANO_LEAN_REV"),
-        &n,
-    )?;
+    let nr = nano_lean();
+    println!("nano-lean {} at {}", nr.tag, nr.rev);
+    clone_at(&env("NANO_LEAN_URL"), &nr.tag, &nr.rev, &n)?;
+    // Releases before v0.4.2 have no PGO script; the arena built them
+    // otherwise.
+    if !n.join("scripts/pgo.sh").is_file() {
+        return Err(gh_error(&format!(
+            "nano-lean {}: no scripts/pgo.sh (releases from v0.4.2 on have it)",
+            nr.tag
+        )));
+    }
     let cmd = |p: &dyn AsRef<std::ffi::OsStr>| {
         let mut c = Command::new(p);
         c.envs(&menv).env_remove("RUSTUP_TOOLCHAIN").current_dir(&n);
@@ -721,10 +764,11 @@ fn summary() -> Result<()> {
     };
     let short = |v: &str| v.chars().take(12).collect::<String>();
     let gr = gruszka();
+    let nr = nano_lean();
     s.push_str(&format!(
         "{nl}, nano-lean {} `{}`, gruszka {} `{}`, susz {};\n",
-        env("NANO_LEAN_TAG"),
-        short(&env("NANO_LEAN_REV")),
+        nr.tag,
+        short(&nr.rev),
         gr.tag,
         short(&gr.rev),
         gr.susz

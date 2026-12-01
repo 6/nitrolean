@@ -67,6 +67,13 @@ name: Mathlib benchmark
 # arena builds it), SUSZ_VERSION for one not listed there (with a warning).
 # The summary names the gruszka tag, commit and susz version used. Empty:
 # GRUSZKA_TAG at GRUSZKA_REV with SUSZ_VERSION, as before.
+#
+# Another nano-lean release (`nano_lean_tag`, e.g. v0.4.4): each job
+# resolves the tag at NANO_LEAN_URL to its commit when it starts, prints
+# it, and builds nano-lean there the same way (its scripts/pgo.sh, which
+# releases from v0.4.2 on have; an older one fails the build step), then
+# runs `nl-fast -q -j N` as above. The summary names the nano-lean tag and
+# commit used. Empty: NANO_LEAN_TAG at NANO_LEAN_REV, as before.
 
 on:
   workflow_dispatch:
@@ -106,6 +113,9 @@ on:
       gruszka_tag:
         description: "gruszka_tag: a gruszka release tag (e.g. v0.2.7) to build instead of GRUSZKA_TAG; empty for GRUSZKA_TAG"
         default: ""
+      nano_lean_tag:
+        description: "nano_lean_tag: a nano-lean release tag (e.g. v0.4.4) to build instead of NANO_LEAN_TAG; empty for NANO_LEAN_TAG"
+        default: ""
   # On a pull request that changes the benchmark: the rep25s slice, x86_64.
   pull_request:
     paths:
@@ -129,7 +139,9 @@ env:
   ELAN_SHA256_AARCH64: 45cde3006f82f98804c94cf2ca4949d117060a5f3cc8afa62f523759947ee21f
   LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
   # nano-lean as the arena's checkers/nano-lean.yaml builds and runs it
-  # (arena commit bc9df997826c3868b90b6f486e72e7d855b97130).
+  # (arena commit bc9df997826c3868b90b6f486e72e7d855b97130). The
+  # nano_lean_tag input builds another release: `cargo xtask mathlib-ci
+  # prepare` resolves the tag to its commit.
   NANO_LEAN_URL: https://github.com/sdiehl/nano-lean
   NANO_LEAN_TAG: v0.4.2
   NANO_LEAN_REV: 5cd4a25de7cdd8a5fadde3fec53e41a6a8693138
@@ -165,6 +177,7 @@ jobs:
           profile: ${{ inputs.profile || 'false' }}
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
           gruszka_tag: ${{ inputs.gruszka_tag }}
+          nano_lean_tag: ${{ inputs.nano_lean_tag }}
 
   aarch64:
     if: github.event_name == 'workflow_dispatch' && inputs.arch != 'x86_64'
@@ -183,3 +196,4 @@ jobs:
           profile: ${{ inputs.profile }}
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
           gruszka_tag: ${{ inputs.gruszka_tag }}
+          nano_lean_tag: ${{ inputs.nano_lean_tag }}
