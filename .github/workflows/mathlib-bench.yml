@@ -58,6 +58,15 @@ name: Mathlib benchmark
 # rustc flags do not apply to it; the summary names it "nitrolean from
 # <branch> (<SHA-256 prefix>)" instead of the commit checked out. `profile`
 # cannot be true with nitrolean_bin (a stripped binary has no symbols).
+#
+# Another gruszka release (`gruszka_tag`, e.g. v0.2.7): each job resolves
+# the tag at GRUSZKA_URL to its commit when it starts, prints it, and builds
+# gruszka there the same way (susz, init.susz, its PGO script; then `susz
+# pack` and its workers, as above). The release's susz version comes from
+# xtask/src/mathlib_ci.rs (GRUSZKA_SUSZ: v0.2.7 takes susz 0.5.1, as the
+# arena builds it), SUSZ_VERSION for one not listed there (with a warning).
+# The summary names the gruszka tag, commit and susz version used. Empty:
+# GRUSZKA_TAG at GRUSZKA_REV with SUSZ_VERSION, as before.
 
 on:
   workflow_dispatch:
@@ -94,6 +103,9 @@ on:
       nitrolean_bin:
         description: "nitrolean_bin: a branch holding nitrolean binaries (bin/x86_64, bin/aarch64) and SHA256SUMS; nitrolean is taken from it instead of built"
         default: ""
+      gruszka_tag:
+        description: "gruszka_tag: a gruszka release tag (e.g. v0.2.7) to build instead of GRUSZKA_TAG; empty for GRUSZKA_TAG"
+        default: ""
   # On a pull request that changes the benchmark: the rep25s slice, x86_64.
   pull_request:
     paths:
@@ -122,7 +134,10 @@ env:
   NANO_LEAN_TAG: v0.4.2
   NANO_LEAN_REV: 5cd4a25de7cdd8a5fadde3fec53e41a6a8693138
   # gruszka as the arena's checkers/gruszka.yaml builds it (arena commit
-  # bc9df997826c3868b90b6f486e72e7d855b97130).
+  # bc9df997826c3868b90b6f486e72e7d855b97130). The gruszka_tag input builds
+  # another release: `cargo xtask mathlib-ci prepare` resolves the tag to
+  # its commit and takes its susz version from xtask/src/mathlib_ci.rs
+  # (GRUSZKA_SUSZ), or SUSZ_VERSION for a release not listed there.
   GRUSZKA_URL: https://github.com/jasisz/gruszka
   GRUSZKA_TAG: v0.2.6
   GRUSZKA_REV: 340e1654b2c77e1a788bc29f57bffdef67543d8f
@@ -149,6 +164,7 @@ jobs:
           hyperfine_runs: ${{ inputs.hyperfine_runs || '3' }}
           profile: ${{ inputs.profile || 'false' }}
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
+          gruszka_tag: ${{ inputs.gruszka_tag }}
 
   aarch64:
     if: github.event_name == 'workflow_dispatch' && inputs.arch != 'x86_64'
@@ -166,3 +182,4 @@ jobs:
           hyperfine_runs: ${{ inputs.hyperfine_runs }}
           profile: ${{ inputs.profile }}
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
+          gruszka_tag: ${{ inputs.gruszka_tag }}

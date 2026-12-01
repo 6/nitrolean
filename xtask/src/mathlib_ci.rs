@@ -30,13 +30,14 @@ use crate::util::{log, root, run, sha256_file};
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Free disk space, add swap and set W; pin NITROLEAN_BIN's commit
-    /// (PROFILE).
+    /// (PROFILE) and GRUSZKA_WANTED's.
     Prepare,
     /// Probe the counters and pick one (WANTED, SLICE, LINES_WANTED).
     Counter,
     /// Build nitrolean (FLAGS), or fetch it from NITROLEAN_BIN.
     BuildNitrolean,
-    /// Build susz and gruszka (FLAGS, GRUSZKA_*, SUSZ_VERSION, INIT_SUSZ_*).
+    /// Build susz and gruszka (FLAGS, GRUSZKA_*, SUSZ_VERSION, INIT_SUSZ_*,
+    /// or the release prepare pinned).
     BuildGruszka,
     /// Build nano-lean (NANO_LEAN_*).
     BuildNanoLean,
@@ -126,10 +127,100 @@ fn ls_remote_commit(out: &str, branch: &str) -> Option<String> {
     })
 }
 
+/// The gruszka releases whose susz differs from the workflow's
+/// SUSZ_VERSION, as the arena's checkers/gruszka.yaml builds them (tag,
+/// susz version, arena commit). Init (INIT_SUSZ_*) is the same for all.
+const GRUSZKA_SUSZ: [(&str, &str, &str); 1] = [(
+    "v0.2.7",
+    "0.5.1",
+    "ad8a3d8d837a08ef56b672c1782d82755a177b24",
+)];
+
+/// The gruszka build: tag, commit and susz version. The workflow's
+/// GRUSZKA_TAG, GRUSZKA_REV and SUSZ_VERSION, unless prepare pinned another
+/// release (GRUSZKA_PIN_TAG, GRUSZKA_PIN_REV, GRUSZKA_PIN_SUSZ).
+struct Gruszka {
+    tag: String,
+    rev: String,
+    susz: String,
+}
+
+fn gruszka() -> Gruszka {
+    let pick = |pin: &str, dflt: &str| {
+        let v = env(pin);
+        if v.is_empty() { env(dflt) } else { v }
+    };
+    Gruszka {
+        tag: pick("GRUSZKA_PIN_TAG", "GRUSZKA_TAG"),
+        rev: pick("GRUSZKA_PIN_REV", "GRUSZKA_REV"),
+        susz: pick("GRUSZKA_PIN_SUSZ", "SUSZ_VERSION"),
+    }
+}
+
+/// With a gruszka tag asked for (GRUSZKA_WANTED), resolves it now to its
+/// commit at GRUSZKA_URL and pins it with its susz version
+/// (GRUSZKA_PIN_*, for build-gruszka and the summary).
+fn pin_gruszka(tag: &str) -> Result<()> {
+    let ok = !tag.starts_with('-')
+        && Command::new("git")
+            .args(["check-ref-format", &format!("refs/tags/{tag}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !ok {
+        return Err(gh_error(&format!("bad gruszka tag {tag}")));
+    }
+    let url = env("GRUSZKA_URL");
+    let out = crate::util::output(Command::new("git").args([
+        "ls-remote",
+        &url,
+        &format!("refs/tags/{tag}"),
+        &format!("refs/tags/{tag}^{{}}"),
+    ]))?;
+    let rev = ls_remote_tag_commit(&out, tag)
+        .ok_or_else(|| gh_error(&format!("no tag {tag} at {url}")))?;
+    let susz = match GRUSZKA_SUSZ.iter().find(|(t, _, _)| *t == tag) {
+        Some((_, v, arena)) => {
+            println!("susz {v}, as the arena's checkers/gruszka.yaml at {arena}");
+            v.to_string()
+        }
+        None if tag == env("GRUSZKA_TAG") => env("SUSZ_VERSION"),
+        None => {
+            let v = env("SUSZ_VERSION");
+            println!(
+                "::warning::gruszka {tag}: no susz version known for it; susz {v} (SUSZ_VERSION) and the workflow's init.susz"
+            );
+            v
+        }
+    };
+    println!("gruszka {tag} at {rev}");
+    gh_append("GITHUB_ENV", &format!("GRUSZKA_PIN_TAG={tag}"))?;
+    gh_append("GITHUB_ENV", &format!("GRUSZKA_PIN_REV={rev}"))?;
+    gh_append("GITHUB_ENV", &format!("GRUSZKA_PIN_SUSZ={susz}"))
+}
+
+/// The commit `git ls-remote` gives for `refs/tags/TAG`: the peeled
+/// `refs/tags/TAG^{}` for an annotated tag, else the tag's own.
+fn ls_remote_tag_commit(out: &str, tag: &str) -> Option<String> {
+    let find = |want: String| {
+        out.lines().find_map(|l| {
+            let (c, r) = l.split_once('\t')?;
+            (r.trim() == want && c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| c.to_string())
+        })
+    };
+    find(format!("refs/tags/{tag}^{{}}")).or_else(|| find(format!("refs/tags/{tag}")))
+}
+
 fn prepare() -> Result<()> {
     let branch = bin_branch();
     if !branch.is_empty() {
         pin_bin_branch(&branch, &env("PROFILE"))?;
+    }
+    let tag = env("GRUSZKA_WANTED").trim().to_string();
+    if !tag.is_empty() {
+        pin_gruszka(&tag)?;
     }
     let w = PathBuf::from(env("HOME")).join("bench");
     gh_append("GITHUB_ENV", &format!("W={}", w.display()))?;
@@ -266,19 +357,16 @@ fn clone_at(url: &str, tag: &str, rev: &str, dir: &Path) -> Result<()> {
 fn build_gruszka() -> Result<()> {
     let menv = mise_env()?;
     let g = w().join("gruszka");
-    clone_at(
-        &env("GRUSZKA_URL"),
-        &env("GRUSZKA_TAG"),
-        &env("GRUSZKA_REV"),
-        &g,
-    )?;
+    let gr = gruszka();
+    println!("gruszka {} at {}, susz {}", gr.tag, gr.rev, gr.susz);
+    clone_at(&env("GRUSZKA_URL"), &gr.tag, &gr.rev, &g)?;
     let flags = env("FLAGS");
     run(Command::new("cargo")
         .args([
             "install",
             "susz",
             "--version",
-            &env("SUSZ_VERSION"),
+            &gr.susz,
             "--locked",
             "--root",
         ])
@@ -632,12 +720,14 @@ fn summary() -> Result<()> {
         )
     };
     let short = |v: &str| v.chars().take(12).collect::<String>();
+    let gr = gruszka();
     s.push_str(&format!(
-        "{nl}, nano-lean {} `{}`, gruszka `{}`, susz {};\n",
+        "{nl}, nano-lean {} `{}`, gruszka {} `{}`, susz {};\n",
         env("NANO_LEAN_TAG"),
         short(&env("NANO_LEAN_REV")),
-        short(&env("GRUSZKA_REV")),
-        env("SUSZ_VERSION")
+        gr.tag,
+        short(&gr.rev),
+        gr.susz
     ));
     let flags = env("FLAGS");
     let counter = env("COUNTER");
@@ -721,6 +811,17 @@ mod tests {
             super::ls_remote_commit("xyz\trefs/heads/bins\n", "bins"),
             None
         );
+    }
+
+    #[test]
+    fn ls_remote_tag() {
+        let (a, c) = ("ab".repeat(20), "cd".repeat(20));
+        let annotated = format!("{a}\trefs/tags/v0.2.7\n{c}\trefs/tags/v0.2.7^{{}}\n");
+        assert_eq!(super::ls_remote_tag_commit(&annotated, "v0.2.7"), Some(c));
+        let light = format!("{a}\trefs/tags/v0.2.7\n");
+        assert_eq!(super::ls_remote_tag_commit(&light, "v0.2.7"), Some(a));
+        assert_eq!(super::ls_remote_tag_commit(&light, "v0.2"), None);
+        assert_eq!(super::ls_remote_tag_commit("", "v0.2.7"), None);
     }
 
     #[test]
