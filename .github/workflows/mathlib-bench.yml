@@ -2,18 +2,28 @@ name: Mathlib benchmark
 
 # Checks the NDJSON export of Mathlib v4.36.0 (`cargo xtask mathlib fetch`),
 # or its rep25s slice (`cargo xtask mathlib rep25s-build`), with nitrolean, with
-# nano-lean and with gruszka, the last two built at the commits the Lean
-# Kernel Arena pins and run as the arena runs them (nano-lean's `nl-fast -q
-# -j N`; gruszka's `susz pack --no-index`, then its workers), on GitHub's
+# nano-lean, with gruszka, with lean4lean and with Lean's own kernel
+# (leanchecker), the others built at the commits the Lean Kernel Arena pins
+# and run as the arena runs them (nano-lean's `nl-fast -q -j N`; gruszka's
+# `susz pack --no-index`, then its workers; `lean4lean --import` and
+# `leanchecker --from-export`, both single-threaded), on GitHub's
 # x86_64 (ubuntu-24.04) and aarch64 (ubuntu-24.04-arm) runners, or one of
 # them (the `arch` input). The runs are nitrolean -j1 and -j4, nano-lean -j1
-# and -j4, gruszka with 1 and 4 workers, and gruszka alone (4 workers) on
-# the packed file, in rounds: within a round the checkers alternate, so
+# and -j4, gruszka with 1 and 4 workers, gruszka alone (4 workers) on the
+# packed file, lean4lean and leanchecker, in rounds: within a round the checkers alternate, so
 # that the runner's noise falls on all alike. Each run is measured as the arena measures it
 # (`cargo xtask bench measure`): instructions, wall time, user and system
 # CPU time, peak RSS. Every run must accept. The job summary gives the
-# medians over the rounds and the ratios nitrolean / nano-lean and
-# nitrolean / gruszka (`cargo xtask bench report`); the artifact holds every row.
+# medians over the rounds and the ratios of nitrolean to each other
+# checker (`cargo xtask bench report`); the artifact holds every row.
+#
+# lean4lean and leanchecker are further checkers: they run on a slice, but
+# on all of Mathlib (slice full, no `lines`) only when asked for
+# (`extra_checkers`: names separated by commas, `all` or `none`; empty:
+# none on all of Mathlib, all on a slice), so that the default run stays
+# short. On all of Mathlib they, some 30 times slower than the others
+# there, run in the first round only and are left out of hyperfine, so
+# that the job ends within its time limit.
 #
 # hyperfine then times the same commands once more, timing only: one
 # warm-up and `hyperfine_runs` runs of each, in two groups (one thread or
@@ -74,6 +84,19 @@ name: Mathlib benchmark
 # releases from v0.4.2 on have; an older one fails the build step), then
 # runs `nl-fast -q -j N` as above. The summary names the nano-lean tag and
 # commit used. Empty: NANO_LEAN_TAG at NANO_LEAN_REV, as before.
+#
+# Another lean4lean version (`lean4lean_ref`: a branch, a tag or a full
+# commit hash; lean4lean publishes no releases, and the arena builds it
+# from its `arena` branch): each job resolves the ref at LEAN4LEAN_URL to
+# its commit when it starts, prints it, and builds lean4lean there the same
+# way. The summary names the ref and commit used. Empty: LEAN4LEAN_REF at
+# LEAN4LEAN_REV.
+#
+# Another Lean toolchain for leanchecker (`leanchecker_toolchain`, e.g.
+# leanprover/lean4:v4.36.0; `--from-export` needs v4.35.0 or later): each
+# job installs it with elan and runs its leanchecker. The summary names
+# the toolchain. Empty: LEANCHECKER_TOOLCHAIN, as the arena's
+# checkers/official.yaml.
 
 on:
   workflow_dispatch:
@@ -116,6 +139,15 @@ on:
       nano_lean_tag:
         description: "nano_lean_tag: a nano-lean release tag (e.g. v0.4.4) to build instead of NANO_LEAN_TAG; empty for NANO_LEAN_TAG"
         default: ""
+      extra_checkers:
+        description: "extra_checkers: further checkers to run (lean4lean, leanchecker; comma-separated, all or none); empty: none on all of Mathlib, all on a slice"
+        default: ""
+      lean4lean_ref:
+        description: "lean4lean_ref: a lean4lean branch, tag or full commit hash to build instead of LEAN4LEAN_REV; empty for LEAN4LEAN_REV"
+        default: ""
+      leanchecker_toolchain:
+        description: "leanchecker_toolchain: a Lean toolchain (e.g. leanprover/lean4:v4.36.0, v4.35.0 or later) whose leanchecker runs; empty for LEANCHECKER_TOOLCHAIN"
+        default: ""
   # On a pull request that changes the benchmark: the rep25s slice, x86_64.
   pull_request:
     paths:
@@ -153,6 +185,17 @@ env:
   GRUSZKA_URL: https://github.com/jasisz/gruszka
   GRUSZKA_TAG: v0.2.6
   GRUSZKA_REV: 340e1654b2c77e1a788bc29f57bffdef67543d8f
+  # lean4lean as the arena's checkers/lean4lean.yaml builds and runs it
+  # (arena commit e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b). The
+  # lean4lean_ref input builds another branch, tag or commit.
+  LEAN4LEAN_URL: https://github.com/digama0/lean4lean
+  LEAN4LEAN_REF: arena
+  LEAN4LEAN_REV: 932afa1419f8c9f21717cb01578cdd4d709df6be
+  # Lean's own kernel as the arena's checkers/official.yaml runs it
+  # (`leanchecker --from-export`, arena commit
+  # e38a7d3fe9c8bfb9ce98d202a4d4448b1c624b4b). The leanchecker_toolchain
+  # input runs another toolchain's.
+  LEANCHECKER_TOOLCHAIN: leanprover/lean4:v4.35.0
   SUSZ_VERSION: 0.5.0
   INIT_SUSZ_URL: https://huggingface.co/datasets/jasisz/susz/resolve/108beeec4e2524eeee237330ec6dd99ee2e50216/susz-0.1/init.susz
   INIT_SUSZ_SHA256: b775c241147ff359c4b50aceef2f47282dad9123ecb9f39e28b3c4db21d638d4
@@ -178,6 +221,9 @@ jobs:
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
           gruszka_tag: ${{ inputs.gruszka_tag }}
           nano_lean_tag: ${{ inputs.nano_lean_tag }}
+          lean4lean_ref: ${{ inputs.lean4lean_ref }}
+          extra_checkers: ${{ inputs.extra_checkers }}
+          leanchecker_toolchain: ${{ inputs.leanchecker_toolchain }}
 
   aarch64:
     if: github.event_name == 'workflow_dispatch' && inputs.arch != 'x86_64'
@@ -197,3 +243,6 @@ jobs:
           nitrolean_bin: ${{ inputs.nitrolean_bin }}
           gruszka_tag: ${{ inputs.gruszka_tag }}
           nano_lean_tag: ${{ inputs.nano_lean_tag }}
+          lean4lean_ref: ${{ inputs.lean4lean_ref }}
+          extra_checkers: ${{ inputs.extra_checkers }}
+          leanchecker_toolchain: ${{ inputs.leanchecker_toolchain }}

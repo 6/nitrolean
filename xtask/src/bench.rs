@@ -1173,12 +1173,14 @@ pub fn measure(m: &Measure) -> Result<()> {
 // report
 
 /// The pairs whose ratios are given, nitrolean first.
-const PAIRS: [(&str, &str); 5] = [
+const PAIRS: [(&str, &str); 7] = [
     ("nitrolean -j1", "nano-lean -j1"),
     ("nitrolean -j4", "nano-lean -j4"),
     ("nitrolean -j1", "gruszka (susz pack + 1 worker)"),
     ("nitrolean -j4", "gruszka (susz pack + 4 workers)"),
     ("nitrolean -j4", "gruszka alone (4 workers)"),
+    ("nitrolean -j1", "lean4lean"),
+    ("nitrolean -j1", "leanchecker"),
 ];
 
 /// The Markdown summary of measure's rows, and a line for each run that did

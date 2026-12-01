@@ -30,7 +30,8 @@ use crate::util::{log, root, run, sha256_file};
 #[derive(clap::Subcommand)]
 pub enum Cmd {
     /// Free disk space, add swap and set W; pin NITROLEAN_BIN's commit
-    /// (PROFILE), GRUSZKA_WANTED's and NANO_LEAN_WANTED's.
+    /// (PROFILE), GRUSZKA_WANTED's, NANO_LEAN_WANTED's and
+    /// LEAN4LEAN_WANTED's.
     Prepare,
     /// Probe the counters and pick one (WANTED, SLICE, LINES_WANTED).
     Counter,
@@ -41,6 +42,12 @@ pub enum Cmd {
     BuildGruszka,
     /// Build nano-lean (NANO_LEAN_*, or the release prepare pinned).
     BuildNanoLean,
+    /// Build lean4lean (LEAN4LEAN_*, or the ref prepare pinned); after
+    /// elan.
+    BuildLean4lean,
+    /// Install the Lean toolchain whose leanchecker runs
+    /// (LEANCHECKER_TOOLCHAIN or LEANCHECKER_WANTED); after elan.
+    InstallLeanchecker,
     /// Fetch the Mathlib export or build the rep25s slice (SLICE).
     Export,
     /// Take the first LINES_WANTED lines and describe the input.
@@ -64,6 +71,8 @@ pub fn main(cmd: Cmd) -> Result<()> {
         Cmd::BuildNitrolean => build_nitrolean(),
         Cmd::BuildGruszka => build_gruszka(),
         Cmd::BuildNanoLean => build_nano_lean(),
+        Cmd::BuildLean4lean => build_lean4lean(),
+        Cmd::InstallLeanchecker => install_leanchecker(),
         Cmd::Export => export(),
         Cmd::Slice => slice(),
         Cmd::Pack => pack(),
@@ -209,6 +218,71 @@ fn pin_nano_lean(tag: &str) -> Result<()> {
     gh_append("GITHUB_ENV", &format!("NANO_LEAN_PIN_REV={rev}"))
 }
 
+/// The lean4lean build: the ref asked for and its commit. The workflow's
+/// LEAN4LEAN_REF and LEAN4LEAN_REV, unless prepare pinned another ref
+/// (LEAN4LEAN_PIN_REF, LEAN4LEAN_PIN_REV).
+struct Lean4lean {
+    r#ref: String,
+    rev: String,
+}
+
+fn lean4lean() -> Lean4lean {
+    let pick = |pin: &str, dflt: &str| {
+        let v = env(pin);
+        if v.is_empty() { env(dflt) } else { v }
+    };
+    Lean4lean {
+        r#ref: pick("LEAN4LEAN_PIN_REF", "LEAN4LEAN_REF"),
+        rev: pick("LEAN4LEAN_PIN_REV", "LEAN4LEAN_REV"),
+    }
+}
+
+/// A full commit hash.
+fn is_commit(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit `git ls-remote` gives for a branch or tag named NAME: the
+/// branch first, then the tag (peeled for an annotated one).
+fn ls_remote_ref_commit(out: &str, name: &str) -> Option<String> {
+    ls_remote_commit(out, name).or_else(|| ls_remote_tag_commit(out, name))
+}
+
+/// With a lean4lean ref asked for (LEAN4LEAN_WANTED: a branch, a tag or a
+/// full commit hash), resolves it now to its commit at LEAN4LEAN_URL and
+/// pins it (LEAN4LEAN_PIN_*, for build-lean4lean and the summary).
+/// lean4lean publishes no releases; the arena builds it from a commit of
+/// its `arena` branch.
+fn pin_lean4lean(r: &str) -> Result<()> {
+    let url = env("LEAN4LEAN_URL");
+    let rev = if is_commit(r) {
+        r.to_ascii_lowercase()
+    } else {
+        let ok = !r.starts_with('-')
+            && Command::new("git")
+                .args(["check-ref-format", &format!("refs/heads/{r}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        if !ok {
+            return Err(gh_error(&format!("bad lean4lean ref {r}")));
+        }
+        let out = crate::util::output(Command::new("git").args([
+            "ls-remote",
+            &url,
+            &format!("refs/heads/{r}"),
+            &format!("refs/tags/{r}"),
+            &format!("refs/tags/{r}^{{}}"),
+        ]))?;
+        ls_remote_ref_commit(&out, r)
+            .ok_or_else(|| gh_error(&format!("no lean4lean branch or tag {r} at {url}")))?
+    };
+    println!("lean4lean {r} at {rev}");
+    gh_append("GITHUB_ENV", &format!("LEAN4LEAN_PIN_REF={r}"))?;
+    gh_append("GITHUB_ENV", &format!("LEAN4LEAN_PIN_REV={rev}"))
+}
+
 /// With a gruszka tag asked for (GRUSZKA_WANTED), resolves it now to its
 /// commit at GRUSZKA_URL and pins it with its susz version
 /// (GRUSZKA_PIN_*, for build-gruszka and the summary).
@@ -260,6 +334,21 @@ fn prepare() -> Result<()> {
     if !tag.is_empty() {
         pin_nano_lean(&tag)?;
     }
+    let r = env("LEAN4LEAN_WANTED").trim().to_string();
+    if !r.is_empty() {
+        pin_lean4lean(&r)?;
+    }
+    let on = pick_checkers(&env("EXTRA_CHECKERS"), full_mathlib(), &further_names())
+        .map_err(|e| gh_error(&format!("extra_checkers: {e}")))?;
+    println!(
+        "further checkers: {}",
+        if on.is_empty() {
+            "none".to_string()
+        } else {
+            on.join(", ")
+        }
+    );
+    gh_append("GITHUB_ENV", &format!("CHECKERS_ON={}", on.join(",")))?;
     let w = PathBuf::from(env("HOME")).join("bench");
     gh_append("GITHUB_ENV", &format!("W={}", w.display()))?;
     crate::ci::free_disk(true)?;
@@ -464,6 +553,145 @@ fn build_nano_lean() -> Result<()> {
         .arg(n.join("target/release/nl-fast")))
 }
 
+/// Clones URL at the commit REV alone (a branch, tag or commit may name it).
+fn clone_rev(url: &str, rev: &str, dir: &Path) -> Result<()> {
+    run(Command::new("git").args(["init", "-q"]).arg(dir))?;
+    run(crate::util::git(dir).args(["fetch", "-q", "--depth", "1", url, rev]))?;
+    run(crate::util::git(dir).args(["checkout", "-q", "FETCH_HEAD"]))?;
+    let head = crate::util::output(crate::util::git(dir).args(["rev-parse", "HEAD"]))?;
+    if head.trim_end() != rev {
+        bail!("{}: HEAD is {}, not {rev}", dir.display(), head.trim_end());
+    }
+    Ok(())
+}
+
+fn lean4lean_bin() -> PathBuf {
+    w().join("lean4lean/.lake/build/bin/lean4lean")
+}
+
+/// As the arena's checkers/lean4lean.yaml: `lake build lean4lean` with the
+/// toolchain its lean-toolchain names (elan installs it).
+fn build_lean4lean() -> Result<()> {
+    if !checker_on("lean4lean") {
+        println!("lean4lean does not run (extra_checkers)");
+        return Ok(());
+    }
+    let l = w().join("lean4lean");
+    let lr = lean4lean();
+    println!("lean4lean {} at {}", lr.r#ref, lr.rev);
+    clone_rev(&env("LEAN4LEAN_URL"), &lr.rev, &l)?;
+    run(Command::new("lake")
+        .args(["build", "lean4lean"])
+        .current_dir(&l))?;
+    run(Command::new("ls").arg("-l").arg(lean4lean_bin()))
+}
+
+/// Whether the input is all of Mathlib (slice full, no line limit).
+fn full_mathlib() -> bool {
+    env("SLICE") == "full" && env("LINES_WANTED").is_empty()
+}
+
+/// The checkers that can run besides nitrolean, nano-lean and gruszka.
+fn further_names() -> Vec<&'static str> {
+    vec!["lean4lean", "leanchecker"]
+}
+
+/// The further checkers that run, from EXTRA_CHECKERS (names separated by
+/// commas or spaces, `all` or `none`); empty: none on all of Mathlib, all
+/// on a slice.
+fn pick_checkers(asked: &str, full: bool, names: &[&'static str]) -> Result<Vec<&'static str>> {
+    let asked: Vec<&str> = asked
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if asked.is_empty() {
+        return Ok(if full { Vec::new() } else { names.to_vec() });
+    }
+    if asked == ["all"] {
+        return Ok(names.to_vec());
+    }
+    if asked == ["none"] {
+        return Ok(Vec::new());
+    }
+    let mut on = Vec::new();
+    for a in asked {
+        let Some(n) = names.iter().find(|n| **n == a) else {
+            bail!(
+                "unknown checker {a} (known: {}, all, none)",
+                names.join(", ")
+            );
+        };
+        if !on.contains(n) {
+            on.push(*n);
+        }
+    }
+    Ok(on)
+}
+
+/// Whether the further checker NAME runs (CHECKERS_ON, which prepare sets).
+fn checker_on(name: &str) -> bool {
+    env("CHECKERS_ON").split(',').any(|n| n == name)
+}
+
+/// The Lean toolchain whose leanchecker runs: LEANCHECKER_WANTED, or the
+/// workflow's LEANCHECKER_TOOLCHAIN.
+fn leanchecker_toolchain() -> String {
+    let v = env("LEANCHECKER_WANTED").trim().to_string();
+    if v.is_empty() {
+        env("LEANCHECKER_TOOLCHAIN")
+    } else {
+        v
+    }
+}
+
+/// An elan toolchain name such as leanprover/lean4:v4.36.0.
+fn toolchain_ok(t: &str) -> bool {
+    !t.is_empty()
+        && !t.starts_with('-')
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-+".contains(&b))
+}
+
+fn leanchecker_dir() -> PathBuf {
+    w().join("leanchecker")
+}
+
+/// As the arena's checkers/official.yaml: a directory whose lean-toolchain
+/// names the toolchain, which elan installs; its leanchecker
+/// (`leanchecker --from-export`, Lean v4.35.0 and later) is found with
+/// `elan which` and written to LEANCHECKER for the runs.
+fn install_leanchecker() -> Result<()> {
+    if !checker_on("leanchecker") {
+        println!("leanchecker does not run (extra_checkers)");
+        return Ok(());
+    }
+    let t = leanchecker_toolchain();
+    if !toolchain_ok(&t) {
+        return Err(gh_error(&format!("bad Lean toolchain {t}")));
+    }
+    let d = leanchecker_dir();
+    fs::create_dir_all(&d)?;
+    fs::write(d.join("lean-toolchain"), format!("{t}\n"))?;
+    run(Command::new("lean").arg("--version").current_dir(&d))?;
+    let bin = crate::util::output(
+        Command::new("elan")
+            .args(["which", "leanchecker"])
+            .current_dir(&d),
+    )
+    .map_err(|e| gh_error(&format!("{t}: no leanchecker ({e:#})")))?;
+    let bin = bin.trim().to_string();
+    println!("leanchecker of {t}: {bin}");
+    gh_append("GITHUB_ENV", &format!("LEANCHECKER={bin}"))
+}
+
+/// Whether lean4lean and leanchecker, single-threaded and some 30 times
+/// slower than nitrolean on Mathlib, run in the first round only (and not
+/// under hyperfine): on all of Mathlib.
+fn slow_once() -> bool {
+    full_mathlib()
+}
+
 /// Checked against the export's SHA-256; Mathlib's checkout and build cache
 /// are removed afterwards for disk space.
 fn export() -> Result<()> {
@@ -609,6 +837,24 @@ fn rounds() -> Result<()> {
             None,
             None,
         )?;
+        if round == 1 || !slow_once() {
+            if checker_on("lean4lean") {
+                one(
+                    "lean4lean",
+                    format!("'{}' --import '{input}'", lean4lean_bin().display()),
+                    None,
+                    None,
+                )?;
+            }
+            if checker_on("leanchecker") {
+                one(
+                    "leanchecker",
+                    format!("'{}' --from-export '{input}'", env("LEANCHECKER")),
+                    Some(&leanchecker_dir()),
+                    None,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -680,7 +926,21 @@ fn hyperfine() -> Result<()> {
             ("nitrolean -j1", format!("{nl} check -j 1 '{input}'")),
             ("nano-lean -j1", format!("'{nf}' -q -j 1 '{input}'")),
             ("gruszka (susz pack + 1 worker)", format!("{g} 1")),
-        ],
+        ]
+        .into_iter()
+        .chain((checker_on("lean4lean") && !slow_once()).then(|| {
+            (
+                "lean4lean",
+                format!("'{}' --import '{input}'", lean4lean_bin().display()),
+            )
+        }))
+        .chain((checker_on("leanchecker") && !slow_once()).then(|| {
+            (
+                "leanchecker",
+                format!("'{}' --from-export '{input}'", env("LEANCHECKER")),
+            )
+        }))
+        .collect::<Vec<_>>(),
     )?;
     group(
         "4",
@@ -773,13 +1033,42 @@ fn summary() -> Result<()> {
         short(&gr.rev),
         gr.susz
     ));
+    let lr = lean4lean();
+    let mut on = Vec::new();
+    if checker_on("lean4lean") {
+        on.push(format!("lean4lean {} `{}`", lr.r#ref, short(&lr.rev)));
+    }
+    if checker_on("leanchecker") {
+        on.push(format!("leanchecker of {}", leanchecker_toolchain()));
+    }
+    let off: Vec<&str> = further_names()
+        .into_iter()
+        .filter(|n| !checker_on(n))
+        .collect();
+    if !on.is_empty() {
+        s.push_str(&format!(
+            "{}{};\n",
+            on.join(", "),
+            if slow_once() {
+                " (first round only, and not under hyperfine, on all of Mathlib)"
+            } else {
+                ""
+            }
+        ));
+    }
+    if !off.is_empty() {
+        s.push_str(&format!(
+            "not run (`extra_checkers`): {};\n",
+            off.join(", ")
+        ));
+    }
     let flags = env("FLAGS");
     let counter = env("COUNTER");
     s.push_str(&format!(
         "rustc flags `{}` (nano-lean: its own script's), {}; instructions by `{counter}`.\n\n",
         if flags.is_empty() { "(none)" } else { &flags },
         if branch.is_empty() {
-            "all PGO"
+            "nitrolean, gruszka and nano-lean PGO"
         } else {
             "gruszka and nano-lean PGO, nitrolean as built for its branch"
         }
@@ -855,6 +1144,39 @@ mod tests {
             super::ls_remote_commit("xyz\trefs/heads/bins\n", "bins"),
             None
         );
+    }
+
+    #[test]
+    fn checkers_picked() {
+        let names = ["a", "b"];
+        let p = |s: &str, full: bool| super::pick_checkers(s, full, &names).unwrap();
+        assert_eq!(p("", true), Vec::<&str>::new());
+        assert_eq!(p("", false), vec!["a", "b"]);
+        assert_eq!(p("all", true), vec!["a", "b"]);
+        assert_eq!(p("none", false), Vec::<&str>::new());
+        assert_eq!(p(" b, a b", true), vec!["b", "a"]);
+        assert!(super::pick_checkers("c", true, &names).is_err());
+    }
+
+    #[test]
+    fn toolchain_names() {
+        assert!(super::toolchain_ok("leanprover/lean4:v4.36.0"));
+        assert!(super::toolchain_ok("leanprover/lean4:nightly-2026-11-14"));
+        assert!(!super::toolchain_ok("-x"));
+        assert!(!super::toolchain_ok("a b"));
+        assert!(!super::toolchain_ok("a;b"));
+        assert!(!super::toolchain_ok(""));
+    }
+
+    #[test]
+    fn ls_remote_ref() {
+        let (a, c, d) = ("ab".repeat(20), "cd".repeat(20), "ef".repeat(20));
+        let out = format!("{a}\trefs/heads/arena\n{c}\trefs/tags/t\n{d}\trefs/tags/t^{{}}\n");
+        assert_eq!(super::ls_remote_ref_commit(&out, "arena"), Some(a));
+        assert_eq!(super::ls_remote_ref_commit(&out, "t"), Some(d));
+        assert_eq!(super::ls_remote_ref_commit(&out, "x"), None);
+        assert!(super::is_commit(&"0a".repeat(20)));
+        assert!(!super::is_commit("0a0a"));
     }
 
     #[test]
