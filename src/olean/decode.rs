@@ -373,11 +373,59 @@ impl<'h, 'a> Decoder<'h, 'a> {
                 let d = self.constant(p, cs.addr)?;
                 self.tape.decls.push(d);
             }
+            self.check_const_names(m.field(1), m.addr)?;
             if !self.tape.lazy.is_empty() {
                 self.scan_lazy()?;
             }
         }
         Ok(())
+    }
+
+    /// Lean writes `constants[i]` under `constNames[i]` (`mkModuleData`
+    /// in `src/Lean/Environment.lean`) and, on import, registers each
+    /// constant under the name from `constNames`. So the two arrays must
+    /// have the same length and agree entry by entry; otherwise a constant
+    /// would be checked under one name and known to Lean under another.
+    fn check_const_names(&mut self, ptr: u64, holder: u64) -> Result<(), Fail> {
+        let arr = self.obj(ptr, holder, "constant names")?;
+        let mut n = 0usize;
+        for p in arr.array()? {
+            let Some(own) = self.tape.decls.get(n).map(|d| d.name) else {
+                return Err(Fail::malformed(
+                    "more constant names than constants in the module data",
+                ));
+            };
+            let listed = self.name(p, arr.addr)?;
+            if !self.same_name(listed, own) {
+                return Err(Fail::malformed(format!(
+                    "constant {n} is listed under another name in the module data"
+                )));
+            }
+            n += 1;
+        }
+        if n != self.tape.decls.len() {
+            return Err(Fail::malformed(
+                "fewer constant names than constants in the module data",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether local names `a` and `b` are equal. The tape shares names by
+    /// address, not by value, so compare them component by component. For
+    /// the module data only, where no name comes from the shared arena.
+    fn same_name(&self, mut a: NameId, mut b: NameId) -> bool {
+        let names = &self.tape.names;
+        loop {
+            if a == b {
+                return true;
+            }
+            match (&names[a.index()], &names[b.index()]) {
+                (NameNode::Str(pa, sa), NameNode::Str(pb, sb)) if sa == sb => (a, b) = (*pa, *pb),
+                (NameNode::Num(pa, ka), NameNode::Num(pb, kb)) if ka == kb => (a, b) = (*pa, *pb),
+                _ => return false,
+            }
+        }
     }
 
     /// Whether local name `n` is the dotted name `s`.

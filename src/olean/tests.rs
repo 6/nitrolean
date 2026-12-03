@@ -118,6 +118,13 @@ fn boxed(n: u64) -> u64 {
 /// A module with `axiom Foo : Sort 1`, `def Bar : Sort 2 := Sort 1` and
 /// `def Baz : Foo → Foo := fun x => x`.
 fn sample() -> Vec<u8> {
+    sample_listing(&[0, 1, 2], false)
+}
+
+/// [`sample`] with `constNames` listing its constants (Baz, Foo, Bar) at
+/// the indices `listed`, as the same name objects or, if `fresh`, as
+/// equal copies.
+fn sample_listing(listed: &[usize], fresh: bool) -> Vec<u8> {
     let mut w = W::new();
     let zero = w.ctor(0, &[], &[0; 8]);
     let one = w.ctor(1, &[zero], &[0; 8]);
@@ -147,7 +154,15 @@ fn sample() -> Vec<u8> {
     let dv_baz = w.ctor(0, &[cv_baz, lam, boxed(1), all_baz], &[1]);
     let ci_baz = w.ctor(1, &[dv_baz], &[]);
     let imports = w.array(&[]);
-    let names = w.array(&[baz, foo, bar]);
+    let own = [baz, foo, bar];
+    let names: Vec<u64> = listed
+        .iter()
+        .map(|&i| match fresh {
+            false => own[i],
+            true => w.name(&[["Baz", "Foo", "Bar"][i]]),
+        })
+        .collect();
+    let names = w.array(&names);
     // Hash-map order: Baz first, though it uses Foo.
     let consts = w.array(&[ci_baz, ci_foo, ci_bar]);
     let extra = w.array(&[]);
@@ -208,6 +223,31 @@ fn loads_and_checks_a_small_module() {
         };
         assert_eq!(env.exprs.get(b), crate::expr::ExprNode::BVar(0));
         crate::check::check_env(&env).expect("accepted");
+    }
+}
+
+/// `constNames[i]` must name `constants[i]`: Lean imports each constant
+/// under the listed name, so a mismatch would check one name and admit
+/// another.
+#[test]
+fn constant_names_must_match_the_constants() {
+    let d = tmpdir("names");
+    for threads in [1, 2] {
+        let good = load_bytes(&d, &sample_listing(&[0, 1, 2], true), threads);
+        assert_eq!(good.expect("equal copies of the names").decls.len(), 3);
+        for (what, listed) in [
+            ("swapped", &[1, 0, 2][..]),
+            ("short", &[0, 1]),
+            ("long", &[0, 1, 2, 2]),
+            ("empty", &[]),
+            ("repeated", &[0, 0, 2]),
+        ] {
+            for fresh in [false, true] {
+                let b = sample_listing(listed, fresh);
+                let e = load_bytes(&d, &b, threads).err().expect(what);
+                assert_eq!(e.class, ErrorClass::Malformed, "{what}: {e}");
+            }
+        }
     }
 }
 

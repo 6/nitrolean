@@ -134,7 +134,9 @@ Field layouts follow from the rule above. "data" is a field computed by Lean
 `constants : Array ConstantInfo`, `extraConstNames : Array Name`,
 `entries : Array (Name × Array EnvExtensionEntry)`; scalar `isModule : Bool`
 at byte 0. `Import` (`src/Lean/Setup.lean:25-33`): `module : Name`; bytes
-`importAll`, `isExported`, `isMeta`.
+`importAll`, `isExported`, `isMeta`. Lean imports `constants[i]` under the
+name `constNames[i]`, so nitrolean requires the two arrays to have the same
+length and `constNames[i]` to equal the name of `constants[i]`.
 
 `Name` (`src/Init/Prelude.lean:4874-4900`): `anonymous` is the scalar 0;
 `str pre s` is tag 1 with fields `pre`, `s : String`; `num pre i` is tag 2
