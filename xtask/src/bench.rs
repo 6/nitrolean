@@ -31,6 +31,10 @@
 //! the first counter that gave a count (perf, perf-u, cachegrind or none)
 //! to CHOICE.
 //!
+//! Both probes bound each `sudo`, `apt-get`, `perf` and cachegrind command
+//! with a timeout; one that runs out of time counts as failed, so a machine
+//! where it hangs is described as having no counters.
+//!
 //! `measure` runs CMD as `sh -c CMD` and measures instructions (all threads
 //! and children), wall time, user and system CPU time and peak RSS (GNU
 //! time's %M). The counter: perf (perf stat -e instructions, around the
@@ -50,8 +54,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -308,6 +314,72 @@ pub fn stdout_of(cmd: &mut Command) -> String {
         .unwrap_or_default()
 }
 
+/// How long the probes give `apt-get`, a `perf` or `sudo` command, and a
+/// run under cachegrind. A machine where one of them hangs (a password
+/// prompt, a stuck package lock, a perf that never returns) is then
+/// described without counters instead of holding the job.
+const APT_LIMIT: Duration = Duration::from_secs(300);
+const SHORT_LIMIT: Duration = Duration::from_secs(30);
+const PERF_LIMIT: Duration = Duration::from_secs(60);
+const CACHEGRIND_LIMIT: Duration = Duration::from_secs(180);
+
+/// Runs `c` in its own process group for at most `limit`: its status, or
+/// `None` if it could not start or ran out of time. Out of time, its group
+/// is asked to stop, then killed; a process that cannot be signalled (one
+/// that `sudo` started as root) is left behind rather than waited for.
+pub fn status_within(c: &mut Command, limit: Duration) -> Option<ExitStatus> {
+    let mut child = c.process_group(0).spawn().ok()?;
+    let pid = child.id() as i32;
+    let t0 = Instant::now();
+    while t0.elapsed() < limit {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return None,
+        }
+    }
+    for sig in [libc::SIGTERM, libc::SIGKILL] {
+        // SAFETY: plain syscall.
+        unsafe { libc::kill(-pid, sig) };
+        let t1 = Instant::now();
+        while t1.elapsed() < Duration::from_secs(2) {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    None
+}
+
+/// As [`Command::output`], for at most `limit` (see [`status_within`]); the
+/// output goes through files, so a full pipe cannot stall it.
+pub fn output_within(c: &mut Command, limit: Duration) -> Option<std::process::Output> {
+    let (o, e) = (
+        crate::corpus::temp_path("out-", ""),
+        crate::corpus::temp_path("err-", ""),
+    );
+    let st = match (fs::File::create(&o), fs::File::create(&e)) {
+        (Ok(fo), Ok(fe)) => status_within(c.stdout(fo).stderr(fe), limit),
+        _ => None,
+    };
+    let out = st.map(|status| std::process::Output {
+        status,
+        stdout: fs::read(&o).unwrap_or_default(),
+        stderr: fs::read(&e).unwrap_or_default(),
+    });
+    let _ = fs::remove_file(&o);
+    let _ = fs::remove_file(&e);
+    out
+}
+
+/// [`stdout_of`] for at most `limit` ("" if it runs out of time).
+fn stdout_within(cmd: &mut Command, limit: Duration) -> String {
+    output_within(cmd.stdin(Stdio::null()), limit)
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
 /// As `$(...)`: without its trailing newlines.
 pub fn chomp(s: &str) -> &str {
     s.trim_end_matches('\n')
@@ -368,7 +440,7 @@ pub fn prepare_perf(pkgs: &[String], fallback: &[&str], log: &Path) {
         let Some(f) = open(append) else { return false };
         let Ok(f2) = f.try_clone() else { return false };
         c.stdin(Stdio::null()).stdout(f).stderr(f2);
-        c.status().map(|s| s.success()).unwrap_or(false)
+        status_within(c, APT_LIMIT).is_some_and(|s| s.success())
     };
     let ok = to_log(
         Command::new("sudo").args(["apt-get", "update", "-q"]),
@@ -387,15 +459,17 @@ pub fn prepare_perf(pkgs: &[String], fallback: &[&str], log: &Path) {
             true,
         );
     }
-    let _ = Command::new("sudo")
-        .args([
-            "sysctl",
-            "-q",
-            "kernel.perf_event_paranoid=-1",
-            "kernel.kptr_restrict=0",
-        ])
-        .stdin(Stdio::null())
-        .status();
+    let _ = status_within(
+        Command::new("sudo")
+            .args([
+                "sysctl",
+                "-q",
+                "kernel.perf_event_paranoid=-1",
+                "kernel.kptr_restrict=0",
+            ])
+            .stdin(Stdio::null()),
+        SHORT_LIMIT,
+    );
 }
 
 /// A small command for the probes to count.
@@ -516,13 +590,14 @@ pub fn ab_probe_write(meta: &Path) -> Result<String> {
         .map(|s| s.to_string())
         .collect();
         args.extend(probe_work());
-        let ok = command(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = status_within(
+            command(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+            PERF_LIMIT,
+        )
+        .is_some_and(|s| s.success());
         if ok
             && perf_csv(o)
                 .iter()
@@ -845,13 +920,14 @@ pub fn probe(choice: &Path) -> Result<String> {
         args.extend(work.iter().cloned());
         let err = Path::new("/tmp/probe-perf-err");
         let st = match fs::File::create(err) {
-            Ok(f) => command(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(f)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false),
+            Ok(f) => status_within(
+                command(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(f),
+                PERF_LIMIT,
+            )
+            .is_some_and(|s| s.success()),
             Err(_) => false,
         };
         if !st {
@@ -878,7 +954,7 @@ pub fn probe(choice: &Path) -> Result<String> {
         uname_r(),
         lscpu_field("Hypervisor vendor")
     ));
-    let dmesg = stdout_of(Command::new("sudo").arg("dmesg"));
+    let dmesg = stdout_within(Command::new("sudo").arg("dmesg"), SHORT_LIMIT);
     let pmu = Regex::new(r"(?i)Performance Events|PMU").unwrap();
     let stamp = Regex::new(r"^\[[^\]]*\] ").unwrap();
     let pmu_lines: String = dmesg
@@ -888,20 +964,20 @@ pub fn probe(choice: &Path) -> Result<String> {
         .map(|l| format!("{};", stamp.replace(l, "")))
         .collect();
     md.push_str(&format!("- PMU in dmesg: `{pmu_lines}`\n"));
-    let pv = Command::new("perf")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| {
-            let mut b = o.stdout;
-            b.extend_from_slice(&o.stderr);
-            String::from_utf8_lossy(&b)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string()
-        })
-        .unwrap_or_default();
+    let pv = output_within(
+        Command::new("perf").arg("--version").stdin(Stdio::null()),
+        SHORT_LIMIT,
+    )
+    .map(|o| {
+        let mut b = o.stdout;
+        b.extend_from_slice(&o.stderr);
+        String::from_utf8_lossy(&b)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    })
+    .unwrap_or_default();
     md.push_str(&format!("- perf: {pv}\n\n"));
     md.push_str("| method | result |\n|---|---|\n");
     let mut picked = "none";
@@ -931,11 +1007,11 @@ pub fn probe(choice: &Path) -> Result<String> {
     .collect();
     args.extend(work);
     let mut cg = String::new();
-    let run = command(&args).stdin(Stdio::null()).output();
-    if run.is_err() {
-        cg.push_str("valgrind: command not found");
+    let run = output_within(command(&args).stdin(Stdio::null()), CACHEGRIND_LIMIT);
+    if run.is_none() {
+        cg.push_str("valgrind: not found or out of time");
     }
-    if let Ok(o) = run {
+    if let Some(o) = run {
         cg.push_str(&String::from_utf8_lossy(&o.stdout));
         cg.push_str(&String::from_utf8_lossy(&o.stderr));
         if o.status.success() {
@@ -1386,5 +1462,21 @@ mod tests {
         assert_eq!(num("12.5abc"), 12.5);
         assert_eq!(num(""), 0.0);
         assert_eq!(cut("héllo", 2), "h");
+    }
+
+    #[test]
+    fn bounded_commands() {
+        let t0 = Instant::now();
+        let mut slow = Command::new("sleep");
+        slow.arg("30").stdin(Stdio::null());
+        assert!(status_within(&mut slow, Duration::from_millis(200)).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        let mut quick = Command::new("echo");
+        quick.arg("hi").stdin(Stdio::null());
+        let o = output_within(&mut quick, Duration::from_secs(30)).expect("ran");
+        assert!(o.status.success());
+        assert_eq!(o.stdout, b"hi\n");
+        let mut missing = Command::new("/nonexistent/command");
+        assert!(status_within(&mut missing, Duration::from_secs(1)).is_none());
     }
 }

@@ -1,9 +1,9 @@
 //! Opening an `.olean` file: the memory map and the fixed header; and the
 //! memory map of an export file, which the reader reads through.
 //!
-//! The layout is documented in `docs/olean-format.md`. This is the only
-//! module of the crate with `unsafe` code: the memory maps themselves.
-//! Everything read from a map goes through bounds-checked slices.
+//! The layout is documented in `docs/olean-format.md`. The memory maps
+//! themselves are unsafe code (see each one's reason). Everything read
+//! from a map goes through bounds-checked slices.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

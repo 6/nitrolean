@@ -134,7 +134,9 @@ Field layouts follow from the rule above. "data" is a field computed by Lean
 `constants : Array ConstantInfo`, `extraConstNames : Array Name`,
 `entries : Array (Name × Array EnvExtensionEntry)`; scalar `isModule : Bool`
 at byte 0. `Import` (`src/Lean/Setup.lean:25-33`): `module : Name`; bytes
-`importAll`, `isExported`, `isMeta`.
+`importAll`, `isExported`, `isMeta`. Lean imports `constants[i]` under the
+name `constNames[i]`, so nitrolean requires the two arrays to have the same
+length and `constNames[i]` to equal the name of `constants[i]`.
 
 `Name` (`src/Init/Prelude.lean:4874-4900`): `anonymous` is the scalar 0;
 `str pre s` is tag 1 with fields `pre`, `s : String`; `num pre i` is tag 2
@@ -227,7 +229,7 @@ to point below its holder; each object's header and size are checked against
 its expected type; scalars and enumerations are range-checked; strings must be
 NUL-terminated UTF-8; counts must fit the arenas' 32-bit ids. All walks are
 iterative. Malformed input is reported with the file and exits with status 2;
-it never panics. The memory map is the only `unsafe` code in nitrolean
+it never panics. The memory map is the only `unsafe` code in the `.olean` reader
 (`src/olean/file.rs`): Lean writes `.olean` files under a temporary name and
 renames them into place, so a mapped file does not change; if another program
 truncates it anyway, reads past the new end fault instead of returning wrong

@@ -12,8 +12,11 @@
 # is also profile-guided, trained on the exports the repository holds
 # (`cargo xtask pgo --repo`, which needs the llvm-tools component and xz).
 description: |
-  **nitrolean** is an independent Lean 4 kernel checker written in Rust, with no
-  unsafe code and no C dependencies.
+  **nitrolean** is an independent Lean 4 kernel checker written in Rust. Its
+  unsafe code is confined to a few marked spots (memory maps, the arenas'
+  slabs, the allocator binding, and unchecked reads of table and arena slots
+  whose indices are in bounds by construction), and its one C dependency is
+  the mimalloc allocator of the binaries.
 
   It reads lean4export's NDJSON (format 3) in one streaming pass into
   hash-consed arenas of names, universe levels and expressions addressed by
