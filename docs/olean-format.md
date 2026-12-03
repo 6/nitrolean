@@ -229,7 +229,7 @@ to point below its holder; each object's header and size are checked against
 its expected type; scalars and enumerations are range-checked; strings must be
 NUL-terminated UTF-8; counts must fit the arenas' 32-bit ids. All walks are
 iterative. Malformed input is reported with the file and exits with status 2;
-it never panics. The memory map is the only `unsafe` code in nitrolean
+it never panics. The memory map is the only `unsafe` code in the `.olean` reader
 (`src/olean/file.rs`): Lean writes `.olean` files under a temporary name and
 renames them into place, so a mapped file does not change; if another program
 truncates it anyway, reads past the new end fault instead of returning wrong

@@ -16,7 +16,10 @@
 //! ops and shifts). Literals below 2^64 never reach it: they are stored
 //! inline in the 16-byte expression node.
 
-// The one exception is the memory map in `olean::file`.
+// Unsafe code is allowed only where marked, each with its reason: the memory
+// maps (`olean::file`), the slabs behind the arenas (`slab`), unchecked reads
+// of hash-table slots and evaluator arenas whose indices are in bounds by
+// construction (`hash`, `check::nbe::val`), and the binaries' allocator.
 #![deny(unsafe_code)]
 
 pub mod check;
