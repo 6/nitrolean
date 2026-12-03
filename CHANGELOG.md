@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Correctness fixes: the `.olean` reader requires each module's constant
+  names (`constNames`) to name its constants, entry by entry, as Lean
+  imports them; universe parameters are ordered by name when levels are
+  normalized, as Lean's kernel orders them, which can decide a level
+  comparison; metadata that Lean copies from constructors into the
+  recursors of nested inductive types is now expected there; and a term
+  with a loose bound variable at the head of a beta redex no longer panics.
 - Declarations are checked on several threads (`check --jobs N`, or
   `NITROLEAN_JOBS`; default: all cores). The verdict, and the failure
   reported, do not depend on it. While the process holds more than three
