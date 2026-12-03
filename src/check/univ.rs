@@ -11,7 +11,7 @@
 use std::cmp::Ordering;
 
 use crate::level::{LevelId, LevelList, LevelNode, LevelParams};
-use crate::name::NameId;
+use crate::name::{NameId, NameNode};
 
 use super::store::Store;
 
@@ -110,10 +110,45 @@ fn kind_rank(n: LevelNode) -> u8 {
     }
 }
 
+/// Lean's order on names (`name::cmp_core` in `src/util/name.cpp`):
+/// component by component from the root, a number before a string,
+/// strings by their bytes, and a name before its extensions.
+fn name_cmp(st: &Store<'_>, a: NameId, b: NameId) -> Ordering {
+    fn parts(st: &Store<'_>, mut n: NameId) -> Vec<NameNode> {
+        let mut v = Vec::new();
+        loop {
+            let node = st.name(n);
+            match node {
+                NameNode::Anon => break,
+                NameNode::Str(p, _) | NameNode::Num(p, _) => n = p,
+            }
+            v.push(node);
+        }
+        v.reverse();
+        v
+    }
+    if a == b {
+        return Ordering::Equal;
+    }
+    let (pa, pb) = (parts(st, a), parts(st, b));
+    for (x, y) in pa.iter().zip(&pb) {
+        let c = match (*x, *y) {
+            (NameNode::Num(_, i), NameNode::Num(_, j)) => i.cmp(&j),
+            (NameNode::Str(_, s), NameNode::Str(_, t)) => st.str(s).cmp(st.str(t)),
+            (NameNode::Num(..), _) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        if c != Ordering::Equal {
+            return c;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
 /// Lean's `is_norm_lt`: a total order in which `succ l` comes right after
-/// `l` and `zero` first. Parameters are ordered by id rather than by name,
-/// which gives the same normal forms up to the order of `max` arguments,
-/// applied the same way on both sides of a comparison.
+/// `l` and `zero` first, with parameters in [`name_cmp`] order. The order
+/// decides the shape of normal forms and, as `normalize` leaves the `max`
+/// that `mk_imax` builds unsorted, it can decide verdicts too.
 fn norm_cmp(st: &Store<'_>, a: LevelId, b: LevelId) -> Ordering {
     if a == b {
         return Ordering::Equal;
@@ -127,7 +162,7 @@ fn norm_cmp(st: &Store<'_>, a: LevelId, b: LevelId) -> Ordering {
             return r1.cmp(&r2);
         }
         return match (n1, n2) {
-            (LevelNode::Param(x), LevelNode::Param(y)) => x.cmp(&y),
+            (LevelNode::Param(x), LevelNode::Param(y)) => name_cmp(st, x, y),
             (LevelNode::Max(x1, y1), LevelNode::Max(x2, y2))
             | (LevelNode::IMax(x1, y1), LevelNode::IMax(x2, y2)) => {
                 if x1 != x2 {
@@ -632,5 +667,23 @@ mod tests {
             }
         }
         assert!(eqs > 100 && geqs > 1000);
+    }
+
+    /// Lean's name order, whatever order the names were made in.
+    #[test]
+    fn parameters_compare_by_name() {
+        let mut env = Env::new();
+        let (b, _) = env.names.str(NameId::ANON, "b").unwrap();
+        let (a, _) = env.names.str(NameId::ANON, "a").unwrap();
+        let (ab, _) = env.names.str(a, "b").unwrap();
+        let (a1, _) = env.names.num(a, 1).unwrap();
+        let (a2, _) = env.names.num(a, 2).unwrap();
+        let st = Store::new(&env);
+        let sorted = [a, a1, a2, ab, b];
+        for (i, &x) in sorted.iter().enumerate() {
+            for (j, &y) in sorted.iter().enumerate() {
+                assert_eq!(name_cmp(&st, x, y), i.cmp(&j), "{i} {j}");
+            }
+        }
     }
 }

@@ -1436,21 +1436,32 @@ fn level(e: &mut Export, l: &Lv, uvw: [Id; 3]) -> Id {
 }
 
 fn univ(v: &mut Cases, id: &'static str, expected: &'static str, a: Lv, b: Lv, why: &'static str) {
+    univ_named(v, id, expected, a, b, ["u", "v", "w"], why);
+}
+
+/// [`univ`] with `U`, `V` and `W` named `names`, declared in that order.
+fn univ_named(
+    v: &mut Cases,
+    id: &'static str,
+    expected: &'static str,
+    a: Lv,
+    b: Lv,
+    names: [&'static str; 3],
+    why: &'static str,
+) {
     v.add(id, "universe.level", expected, why, move |tc| {
         let meta = tc.export(&["K.triv"], false)?.meta;
         let mut e = Export::empty(&meta);
-        let u = e.lparam("u");
-        let vv = e.lparam("v");
-        let w = e.lparam("w");
-        let la = level(&mut e, &a, [u, vv, w]);
-        let lb = level(&mut e, &b, [u, vv, w]);
+        let ps = names.map(|n| e.lparam(n));
+        let la = level(&mut e, &a, ps);
+        let lb = level(&mut e, &b, ps);
         let sa = e.sort(la);
         let sb = e.sort(lb);
         let ty = e.pi("x", sa, sb);
         let sa = e.sort(la);
         let x = e.bvar(0);
         let val = e.lam("x", sa, x);
-        e.add_def("K.f", ty, val, &["u", "v", "w"], "safe");
+        e.add_def("K.f", ty, val, &names, "safe");
         Ok(e)
     });
 }
@@ -1582,6 +1593,15 @@ fn universe_cases(v: &mut Cases) {
         imax(succ(U), V),
         succ(max(U, V)),
         "imax (u+1) v is 0 when v = 0",
+    );
+    univ_named(
+        v,
+        "univ-param-name-order",
+        "reject",
+        imax(U, succ(V)),
+        max(succ(V), U),
+        ["v", "u", "w"],
+        "imax v (u+1) vs max (u+1) v: Lean orders parameters by name, so its normal forms differ",
     );
 
     v.add(

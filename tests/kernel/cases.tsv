@@ -116,6 +116,7 @@ univ-max-absorb	universe.level	accept	accept	idempotence + commutativity
 univ-param-swap	universe.level	reject	reject	distinct parameters
 univ-succ-param	universe.level	reject	reject	u+1 ≠ u
 univ-imax-succ-left	universe.level	reject	reject	imax (u+1) v is 0 when v = 0
+univ-param-name-order	universe.level	reject	reject	imax v (u+1) vs max (u+1) v: Lean orders parameters by name, so its normal forms differ
 lparam-undeclared	universe.params	reject	reject	K.lp uses u but declares no level params
 lparam-duplicate	universe.params	reject	reject	K.lp declares level params [u, u]
 lparam-const-too-many	universe.params	reject	reject	Eq.refl.{u, u} (one param expected)
