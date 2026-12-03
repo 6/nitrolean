@@ -3127,6 +3127,72 @@ fn fuzz_cases(v: &mut Cases) {
         |tc| mdata_in_type(tc, &["K.Wrap.mk", "K.Wrap.rec"], "K.Wrap", &["type"]),
     );
     v.add(
+        "fuzz-mdata-nested-field",
+        "inductive.mdata",
+        "reject",
+        "the type of PosNested.mk's field, List (Nat → PosNested), under mdata, the recursors as \
+         exported: Lean derives them with the mdata and rejects (invalid recursor)",
+        |tc| {
+            mdata_in_type(
+                tc,
+                &["K.PosNested.mk", "K.PosNested.rec", "K.PosNested.rec_1"],
+                "K.PosNested.mk",
+                &["type"],
+            )
+        },
+    );
+    v.add(
+        "fuzz-mdata-nested-field-rec",
+        "inductive.mdata",
+        "accept",
+        "the type of PosNested.mk's field under mdata, and the same in the minor premise of both \
+         recursors, in their types and in all their rules: Lean accepts",
+        |tc| {
+            let mut e = mdata_in_type(
+                tc,
+                &["K.PosNested.mk", "K.PosNested.rec", "K.PosNested.rec_1"],
+                "K.PosNested.mk",
+                &["type"],
+            )?;
+            // Past the two motives, the first minor premise's field.
+            let path = ["body", "body", "type", "type"];
+            for rec in ["K.PosNested.rec", "K.PosNested.rec_1"] {
+                let t = e.decl_id(rec, "type");
+                let m = mdata_at(&mut e, t, &path);
+                e.set(rec, "type", json!(m));
+                let n = e.decl(rec)["rules"].as_array().unwrap().len();
+                for i in 0..n {
+                    let rhs = e.decl(rec)["rules"][i]["rhs"].as_u64().unwrap();
+                    let m = mdata_at(&mut e, rhs, &path);
+                    e.decl(rec)["rules"][i]["rhs"] = json!(m);
+                }
+            }
+            // The rule for mk also binds the field itself.
+            let rhs = e.decl("K.PosNested.rec")["rules"][0]["rhs"]
+                .as_u64()
+                .unwrap();
+            let field = ["body", "body", "body", "body", "body", "type"];
+            let m = mdata_at(&mut e, rhs, &field);
+            e.decl("K.PosNested.rec")["rules"][0]["rhs"] = json!(m);
+            Ok(e)
+        },
+    );
+    v.add(
+        "fuzz-mdata-nested-arg",
+        "inductive.mdata",
+        "reject",
+        "the Nat in PosNested.mk's field List (Nat → PosNested) under mdata, the recursors as \
+         exported: Lean derives them with the mdata and rejects (invalid recursor)",
+        |tc| {
+            mdata_in_type(
+                tc,
+                &["K.PosNested.mk", "K.PosNested.rec", "K.PosNested.rec_1"],
+                "K.PosNested.mk",
+                &["type", "arg", "type"],
+            )
+        },
+    );
+    v.add(
         "fuzz-mdata-nested-rec-rule",
         "inductive.mdata",
         "reject",

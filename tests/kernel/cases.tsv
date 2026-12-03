@@ -272,6 +272,9 @@ fuzz-mdata-nested-head	inductive.mdata	reject	reject	PosNested.mk's field List (
 fuzz-mdata-ctor-index	inductive.mdata	reject	reject	the index 0 of V.mk's result type V 0 under mdata, V.rec as exported: Lean derives V.rec with the mdata and rejects (invalid recursor)
 fuzz-mdata-ctor-index-rec	inductive.mdata	accept	accept	the index 0 of V.mk's result type under mdata, and the same in V.rec's minor premise, in its type and in its rule: Lean accepts
 fuzz-mdata-ind-param-domain	inductive.mdata	reject	reject	the type of Wrap's parameter α under mdata, Wrap.rec as exported: Lean derives Wrap.rec with the mdata and rejects (invalid recursor)
+fuzz-mdata-nested-field	inductive.mdata	reject	reject	the type of PosNested.mk's field, List (Nat → PosNested), under mdata, the recursors as exported: Lean derives them with the mdata and rejects (invalid recursor)
+fuzz-mdata-nested-field-rec	inductive.mdata	accept	accept	the type of PosNested.mk's field under mdata, and the same in the minor premise of both recursors, in their types and in all their rules: Lean accepts
+fuzz-mdata-nested-arg	inductive.mdata	reject	reject	the Nat in PosNested.mk's field List (Nat → PosNested) under mdata, the recursors as exported: Lean derives them with the mdata and rejects (invalid recursor)
 fuzz-mdata-nested-rec-rule	inductive.mdata	reject	reject	the body of a rule of PosNested.rec_1, a recursor of the nested List, under mdata: Lean rejects (invalid recursor)
 fuzz-mdata-eq-type	quot	reject	reject	the Prop at the end of Eq's type under mdata: Lean accepts Eq, but its quotient check compares Eq's type syntactically and rejects
 fuzz-mdata-eq-refl-type	quot	reject	reject	the type of Eq.refl's argument a under mdata: Lean's quotient check compares Eq.refl's type syntactically and rejects

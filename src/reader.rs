@@ -2611,10 +2611,12 @@ impl State {
                 .any(|(_, t)| self.mdata.contains_key(t));
             // The recursors of nested types are also derived from the
             // constructors of the types they nest, which are clean if no
-            // inductive type has metadata.
+            // inductive type has metadata. Metadata copied from this block's
+            // constructors goes into the minor premises, which every recursor
+            // of the block binds, the nested ones' included.
             derived_mdata = if clean && (!nested || self.env.mdata_types.is_empty()) {
                 Some(false)
-            } else if copied && !nested {
+            } else if copied {
                 Some(true)
             } else {
                 None
