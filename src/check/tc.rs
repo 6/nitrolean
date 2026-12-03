@@ -691,10 +691,13 @@ impl<'e> Tc<'e> {
         }
         if !self.st.has_loose_bvars(f) {
             self.st.apps(f, &args[i..])
-        } else if let ExprNode::BVar(k) = self.st.node(f) {
-            let h = args[i - k as usize - 1];
-            self.st.apps(h, &args[i..])
+        } else if let ExprNode::BVar(k) = self.st.node(f)
+            && let Some(j) = i.checked_sub(k as usize + 1)
+        {
+            self.st.apps(args[j], &args[i..])
         } else {
+            // Also a variable bound outside the lambdas: loose in `e`, which
+            // the checker rejects where it meets it.
             e
         }
     }
@@ -2041,4 +2044,30 @@ fn num_integer_gcd(mut a: BigUint, mut b: BigUint) -> BigUint {
         b = r;
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::ext::Ext;
+    use crate::env::Env;
+    use crate::expr::BinderInfo;
+    use crate::name::NameId;
+
+    /// A head bound outside the lambdas is loose: left as it is, not looked
+    /// up among the arguments.
+    #[test]
+    fn cheap_beta_reduce_leaves_loose_heads() {
+        let env = Env::new();
+        let ext = Ext::new(&env);
+        let mut tc = Tc::new(Store::new(&env), &ext, 0);
+        let prop = tc.st.sort(LevelId::ZERO);
+        for k in [0, 1, 2] {
+            let b = tc.st.bvar(k);
+            let f = tc.st.lam(BinderInfo::Default, NameId::ANON, prop, b);
+            let e = tc.st.app(f, prop);
+            let r = tc.cheap_beta_reduce(e);
+            assert_eq!(r, if k == 0 { prop } else { e }, "#{k}");
+        }
+    }
 }
